@@ -1,4 +1,4 @@
-.PHONY: test lint format eval-smoke eval train train-wait
+.PHONY: test lint format eval-smoke eval train train-wait demo
 
 # The project venv's bin is on PATH (set in the loop's loop.env, which also sets
 # DATA_DIR and RUNS_DIR). Gates run on CPU, offline, with no MIDI hardware.
@@ -38,3 +38,9 @@ train:
 # Example: make train-wait RUN=m1-001
 train-wait:
 	python scripts/train.py --wait $(RUN)
+
+# Playable M1 duet demo (DEL7). Offline by default (a scripted performer, no MIDI
+# hardware); set LIVE_MIDI=1 and drop --performer to play a real keyboard. See
+# the README "Playable demo" section. Example: make demo ARGS="--key 'G major'"
+demo:
+	python scripts/play_m1.py $(ARGS)
