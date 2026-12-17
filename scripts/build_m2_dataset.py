@@ -483,14 +483,19 @@ def build_stage_c(
     pairs: list[BandPair] = []
     stats: dict = {}
 
+    # The loaders only supply each pair's raw notes here; the builder re-fits
+    # every part to the band's voice budget in ``make_band_score``, so the pair
+    # ids come from the band ``tokenizer`` below, not from the loader. Let each
+    # loader use its own source-appropriate default tokenizer (Groove needs more
+    # than four voices for stacked kick/snare/hats/cymbals) rather than forcing
+    # the 4-voice band tokenizer on it, which would reject real drum polyphony
+    # while reading notes the builder then thins anyway.
     try:
         find_filobass_root(data_dir / "filobass")
     except FileNotFoundError:
         stats["filobass"] = "not present"
     else:
-        tracks = list(
-            load_filobass(data_dir / "filobass", tokenizer=tokenizer, limit=limit_filobass)
-        )
+        tracks = list(load_filobass(data_dir / "filobass", limit=limit_filobass))
         fb = filobass_band_pairs(tracks, config, tokenizer, min_len=min_len)
         pairs.extend(fb)
         stats["filobass"] = {"tracks": len(tracks), "pairs": len(fb)}
@@ -500,11 +505,7 @@ def build_stage_c(
     except FileNotFoundError:
         stats["jazzsamba"] = "not present"
     else:
-        tracks = list(
-            load_jazzsamba(
-                data_dir / "jazzsamba", tokenizer=tokenizer, limit=limit_jazzsamba
-            )
-        )
+        tracks = list(load_jazzsamba(data_dir / "jazzsamba", limit=limit_jazzsamba))
         js = jazzsamba_band_pairs(tracks, config, tokenizer, min_len=min_len)
         pairs.extend(js)
         stats["jazzsamba"] = {"stems": len(tracks), "pairs": len(js)}
@@ -514,9 +515,7 @@ def build_stage_c(
     except FileNotFoundError:
         stats["groove"] = "not present"
     else:
-        perfs = list(
-            load_groove(data_dir / "groove", tokenizer=tokenizer, limit=limit_groove)
-        )
+        perfs = list(load_groove(data_dir / "groove", limit=limit_groove))
         gr = groove_band_pairs(perfs, config, tokenizer, min_len=min_len)
         pairs.extend(gr)
         stats["groove"] = {"performances": len(perfs), "pairs": len(gr)}
