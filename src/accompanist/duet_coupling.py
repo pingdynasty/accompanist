@@ -31,6 +31,15 @@ player reacts over. "Busy" and "sparse" are fixed onset-rate thresholds on that
 window -- musically, running eighth-notes versus mostly resting -- so the mapping
 from recent performer density to bass activity is consistent across every pair
 and a model can learn it.
+
+The same recent-density signal drives the rest of the M2 band
+(:func:`couple_band_to_performer`), each part by its own role: the comping piano
+lays out where the soloist is busy and fills the space where the soloist rests,
+and the drums simplify under a busy soloist by dropping their off-beat
+ornaments and keeping the on-beat pulse. Every rule is derived only from the
+performer's onsets, is the same for every pair, and leaves pitches and range
+untouched -- it only drops or repeats events the band already played -- so the
+coupling is a label the model can learn, not a per-stimulus tweak.
 """
 
 from __future__ import annotations
@@ -45,7 +54,11 @@ __all__ = [
     "CouplingParams",
     "performer_onset_rate",
     "couple_bass_to_performer",
+    "couple_piano_to_performer",
+    "couple_drums_to_performer",
+    "couple_band_to_performer",
     "coupling_stats",
+    "band_coupling_stats",
 ]
 
 
@@ -202,4 +215,155 @@ def coupling_stats(
         "coupled_onsets_by_region": coup,
         "original_onsets_per_beat": per_beat(orig),
         "coupled_onsets_per_beat": per_beat(coup),
+    }
+
+
+# ---------------------------------------------------------------------------
+# M2 band coupling: the same recent-density signal, each part by its own role.
+# ---------------------------------------------------------------------------
+
+# Part names coupled by their own rule; any other part (for example a second
+# melodic voice) is passed through unchanged by :func:`couple_band_to_performer`.
+BASS_PART = "bass"
+PIANO_PART = "piano"
+DRUMS_PART = "drums"
+
+
+def _num_beats(performer: Sequence[Note], part: Sequence[Note]) -> int:
+    perf_end = max((n.end for n in performer), default=0.0)
+    part_end = max((n.end for n in part), default=0.0)
+    return max(_beat_of(max(perf_end, part_end)), 0) + 1
+
+
+def _region_at(rates: Sequence[str], start: float) -> str:
+    b = _beat_of(start)
+    if 0 <= b < len(rates):
+        return rates[b]
+    return "medium"
+
+
+def _chord_events(notes: Sequence[Note]) -> list[tuple[float, list[Note]]]:
+    """Group notes that share an onset into chord events, ordered by onset."""
+    ordered = sorted(notes, key=lambda n: (n.start, n.pitch))
+    events: list[tuple[float, list[Note]]] = []
+    for n in ordered:
+        if events and abs(n.start - events[-1][0]) < 1e-9:
+            events[-1][1].append(n)
+        else:
+            events.append((n.start, [n]))
+    return events
+
+
+def couple_piano_to_performer(
+    performer: Sequence[Note],
+    piano: Sequence[Note],
+    params: CouplingParams | None = None,
+) -> list[Note]:
+    """Return a comping piano that lays out when busy and fills when sparse.
+
+    The piano is treated as a sequence of chord events (notes sharing an onset).
+    Where the performer is busy the whole chord event is dropped (the piano lays
+    out of the soloist's way); where the performer lays out a copy of the chord
+    is added at the midpoint to the next event (the piano fills the space);
+    otherwise the chord stands. Filled chords repeat pitches the piano already
+    played, so harmony and range are untouched.
+    """
+    params = params or CouplingParams()
+    if not piano:
+        return []
+    events = _chord_events(piano)
+    rates = [
+        _region(r, params)
+        for r in performer_onset_rate(performer, _num_beats(performer, piano), params)
+    ]
+    out: list[Note] = []
+    for i, (start, chord) in enumerate(events):
+        region = _region_at(rates, start)
+        if region == "busy":
+            continue
+        out.extend(chord)
+        if region == "sparse":
+            next_start = (
+                events[i + 1][0]
+                if i + 1 < len(events)
+                else max(n.end for n in chord)
+            )
+            mid = (start + next_start) / 2.0
+            if mid - start > 1e-6 and next_start - mid > 1e-6:
+                vel = max(1, min(127, params.fill_velocity))
+                for n in chord:
+                    end = min(next_start, mid + (n.end - n.start))
+                    if end > mid:
+                        out.append(Note(n.pitch, vel, mid, end, n.voice))
+    out.sort(key=lambda n: (n.start, n.pitch))
+    return out
+
+
+def couple_drums_to_performer(
+    performer: Sequence[Note],
+    drums: Sequence[Note],
+    params: CouplingParams | None = None,
+) -> list[Note]:
+    """Return drums that simplify under a busy soloist.
+
+    Where the performer is busy, the drums drop their off-beat onsets (the ride
+    and hat ornaments) and keep only the hits that land on a beat, thinning to
+    the core pulse so they stay out of the soloist's way; elsewhere the drums are
+    left as played. Pitches (General-MIDI percussion numbers) are never changed.
+    """
+    params = params or CouplingParams()
+    if not drums:
+        return []
+    rates = [
+        _region(r, params)
+        for r in performer_onset_rate(performer, _num_beats(performer, drums), params)
+    ]
+    out: list[Note] = []
+    for n in sorted(drums, key=lambda n: (n.start, n.pitch)):
+        on_beat = abs(n.start - round(n.start)) < 1e-9
+        if _region_at(rates, n.start) == "busy" and not on_beat:
+            continue
+        out.append(n)
+    return out
+
+
+def couple_band_to_performer(
+    performer: Sequence[Note],
+    band: dict[str, Sequence[Note]],
+    params: CouplingParams | None = None,
+) -> dict[str, list[Note]]:
+    """Couple every band part to the performer, each by its role's rule.
+
+    ``band`` maps a part name to its notes. ``bass``, ``piano`` and ``drums`` are
+    coupled by :func:`couple_bass_to_performer`,
+    :func:`couple_piano_to_performer` and :func:`couple_drums_to_performer`; any
+    other part (such as a second melodic voice) is returned unchanged. The result
+    maps each input part name to its coupled notes.
+    """
+    params = params or CouplingParams()
+    couplers = {
+        BASS_PART: couple_bass_to_performer,
+        PIANO_PART: couple_piano_to_performer,
+        DRUMS_PART: couple_drums_to_performer,
+    }
+    out: dict[str, list[Note]] = {}
+    for name, notes in band.items():
+        coupler = couplers.get(name)
+        out[name] = coupler(performer, notes, params) if coupler else list(notes)
+    return out
+
+
+def band_coupling_stats(
+    performer: Sequence[Note],
+    original_band: dict[str, Sequence[Note]],
+    coupled_band: dict[str, Sequence[Note]],
+    params: CouplingParams | None = None,
+) -> dict[str, dict]:
+    """Per-part :func:`coupling_stats` for a whole band, keyed by part name."""
+    params = params or CouplingParams()
+    return {
+        name: coupling_stats(
+            performer, notes, coupled_band.get(name, []), params
+        )
+        for name, notes in original_band.items()
     }
