@@ -1,0 +1,138 @@
+"""Offline tests for the standard charts and their MMA rendering.
+
+These test chart definitions, transposition to all 12 keys, bars per chorus and
+MMA input generation as pure Python. No MMA, no subprocess, no network, no
+``$DATA_DIR``.
+"""
+
+import pytest
+
+from accompanist.charts import (
+    NOTE_NAMES,
+    STANDARD_CHARTS,
+    BackingSpec,
+    Chart,
+    Chord,
+    chart_to_mma,
+    enumerate_specs,
+    unit_id,
+)
+
+EXPECTED_BARS = {"blues_major": 12, "ii_V_I": 4, "circle_of_fifths": 8}
+
+
+def test_all_standard_charts_present():
+    assert set(STANDARD_CHARTS) == set(EXPECTED_BARS)
+
+
+@pytest.mark.parametrize("name,bars", EXPECTED_BARS.items())
+def test_bars_per_chorus(name, bars):
+    assert STANDARD_CHARTS[name].bars_per_chorus == bars
+    assert len(STANDARD_CHARTS[name].bars) == bars
+
+
+def test_blues_form_roots_in_c():
+    roots = [c.root for c in STANDARD_CHARTS["blues_major"].bars]
+    assert roots == [0, 5, 0, 0, 5, 5, 0, 0, 7, 5, 0, 7]
+    assert all(c.quality == "7" for c in STANDARD_CHARTS["blues_major"].bars)
+
+
+def test_ii_V_I_in_c():
+    bars = STANDARD_CHARTS["ii_V_I"].bars
+    assert [(c.root, c.quality) for c in bars] == [
+        (2, "m7"),
+        (7, "7"),
+        (0, "maj7"),
+        (0, "maj7"),
+    ]
+
+
+def test_circle_of_fifths_moves_by_fourths():
+    roots = [c.root for c in STANDARD_CHARTS["circle_of_fifths"].bars]
+    assert roots == [0, 5, 10, 3, 8, 1, 6, 11]
+    assert all(c.quality == "7" for c in STANDARD_CHARTS["circle_of_fifths"].bars)
+
+
+def test_chord_transpose_wraps_octave():
+    assert Chord(7, "7").transpose(7) == Chord(2, "7")
+    assert Chord(0, "maj7").transpose(12) == Chord(0, "maj7")
+
+
+def test_transpose_preserves_quality_and_bar_count():
+    chart = STANDARD_CHARTS["ii_V_I"]
+    for pc in range(12):
+        t = chart.transpose(pc)
+        assert isinstance(t, Chart)
+        assert t.bars_per_chorus == chart.bars_per_chorus
+        assert [c.quality for c in t.bars] == [c.quality for c in chart.bars]
+        assert [c.root for c in t.bars] == [(c.root + pc) % 12 for c in chart.bars]
+
+
+def test_mma_chord_names():
+    assert Chord(0, "7").mma_name() == "C7"
+    assert Chord(2, "m7").mma_name() == "Dm7"
+    assert Chord(0, "maj7").mma_name() == "Cmaj7"
+    assert Chord(3, "7").mma_name() == "Eb7"
+
+
+def test_unknown_quality_rejected():
+    with pytest.raises(ValueError):
+        Chord(0, "dim7")
+
+
+def test_chart_to_mma_header_and_bars():
+    text = chart_to_mma(STANDARD_CHARTS["ii_V_I"], tempo=140, key_pc=0, groove="Swing")
+    lines = text.splitlines()
+    assert lines[0] == "Tempo 140"
+    assert lines[1] == "Groove Swing"
+    bar_lines = [ln for ln in lines if ln and ln[0].isdigit()]
+    assert bar_lines == ["1 Dm7", "2 G7", "3 Cmaj7", "4 Cmaj7"]
+
+
+def test_chart_to_mma_transposes():
+    text = chart_to_mma(STANDARD_CHARTS["ii_V_I"], tempo=120, key_pc=2)
+    bar_lines = [ln for ln in text.splitlines() if ln and ln[0].isdigit()]
+    # ii-V-I up two semitones: Em7 A7 Dmaj7 Dmaj7.
+    assert bar_lines == ["1 Em7", "2 A7", "3 Dmaj7", "4 Dmaj7"]
+
+
+def test_chart_to_mma_multiple_choruses_number_bars_continuously():
+    text = chart_to_mma(STANDARD_CHARTS["ii_V_I"], tempo=120, choruses=3)
+    bar_lines = [ln for ln in text.splitlines() if ln and ln[0].isdigit()]
+    assert len(bar_lines) == 12
+    assert bar_lines[0].startswith("1 ")
+    assert bar_lines[-1].startswith("12 ")
+
+
+def test_chart_to_mma_rejects_zero_choruses():
+    with pytest.raises(ValueError):
+        chart_to_mma(STANDARD_CHARTS["ii_V_I"], tempo=120, choruses=0)
+
+
+def test_enumerate_specs_covers_all_12_keys_per_chart():
+    specs = enumerate_specs(tempos=[120, 160], choruses=2)
+    assert len(specs) == len(STANDARD_CHARTS) * 12 * 2
+    for name in STANDARD_CHARTS:
+        keys = {s.key for s in specs if s.chart == name}
+        assert keys == set(NOTE_NAMES)
+        assert len(keys) == 12
+
+
+def test_enumerate_specs_metadata_consistent():
+    specs = enumerate_specs(charts=["blues_major"], tempos=[90], choruses=2)
+    assert len(specs) == 12
+    for spec in specs:
+        assert isinstance(spec, BackingSpec)
+        assert spec.chart == "blues_major"
+        assert spec.bars_per_chorus == 12
+        assert spec.total_bars == 24
+        assert spec.key == NOTE_NAMES[spec.key_pc]
+
+
+def test_enumerate_specs_requires_tempo():
+    with pytest.raises(ValueError):
+        enumerate_specs(tempos=[])
+
+
+def test_unit_id_stem():
+    assert unit_id("blues_major", "Eb", 160) == "blues_major_Eb_160bpm"

@@ -22,6 +22,14 @@ note.
   tests so they need no `$DATA_DIR`, GPU or network. Regenerate it with
   `python tests/fixtures/make_m1_dataset_fixture.py`.
 
+## MMA backing fixture
+
+- `mma_backing_sample.mid` — a two-bar `C7 | F7` Swing backing pre-rendered with
+  MMA, holding the drum, chord and bass tracks MMA produces. The backing-renderer
+  tests read it so they never invoke MMA: they extract the bass part and tokenize
+  it offline. Regenerate it (MMA on PATH) with
+  `python tests/fixtures/make_mma_backing_fixture.py`.
+
 ## groove/
 
 A miniature stand-in for the Groove MIDI Dataset, used by the loader tests so
