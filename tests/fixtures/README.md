@@ -72,3 +72,18 @@ stems named `<instrument>.transcribed.derived.mid` under
 - `01-so_what` — a catalog row leaving its tempo blank (swung), with a
   `saxophone_alto` AMT stem whose five simultaneous notes exceed the voice budget
   so the loader's polyphony fit drops the surplus.
+
+## jht/
+
+A tiny hand-built stand-in for the Jazz Harmony Treebank, used by the chart
+loader tests so they need no `$DATA_DIR`. `treebank.json` is a three-tune array
+in the corpus's own shape (`title`, `composers`, `year`, `meter`, `key`,
+`measures`/`beats`/`chords`, optional `turnaround`):
+
+- `Blue Test` — 4/4 with a bar holding two chords (beats 1 and 3), a skipped bar
+  (a sustaining chord, so the token stream still emits an empty bar) and a
+  `turnaround` marker.
+- `Waltz Test` — 3/4 with chords on beats 1, 2 and 3, and no `turnaround`.
+- `Odd Test` — 4/4 with an off-meter beat (beat 5) that the loader clamps to the
+  bar's last grid tick.
+
