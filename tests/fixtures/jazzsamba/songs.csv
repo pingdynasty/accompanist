@@ -1,0 +1,3 @@
+song_id,song_subdir_basename,title,genre,time_signature,bpm,is_swung
+0,00-blue_bossa,Blue Bossa,latin,4/4,160.0,False
+1,01-so_what,So What,modal,4/4,,True
