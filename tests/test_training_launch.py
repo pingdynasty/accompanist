@@ -55,7 +55,13 @@ def test_launch_refused_while_gpu_locked(monkeypatch, tmp_path):
     monkeypatch.setenv("RUNS_DIR", str(tmp_path))
     config = tmp_path / "dummy.toml"
     config.write_text('model = "dummy"\nsteps = 1\n')
-    # The current (live) process holds the lock, so a launch must be refused.
+    # The current (live) process holds the lock and, as far as launch's identity
+    # check can tell, is running the training worker, so a launch must be refused.
+    monkeypatch.setattr(
+        gpulock,
+        "_default_command_line",
+        lambda pid: f"python -m {gpulock.WORKER_FINGERPRINT}",
+    )
     gpulock.acquire(gpulock.lock_path(tmp_path), os.getpid())
     try:
         assert launch(config=str(config), run_id="busy", max_minutes=None, resume=False) == 1
