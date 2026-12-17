@@ -15,18 +15,19 @@ or the ids would not be valid for the model.
 
 It is offline and deterministic: no MMA, no subprocess, no network, no GPU.
 
-Each scored position is scored on its full trailing context (its trailing
-``max_seq_len`` tokens), evaluated in batches so a long sequence takes a handful
-of forward passes rather than one per token. A duet pair is tens of thousands of
-tokens, so scoring every pair in a split is still many hours of CPU; ``--max-pairs``
-scores a deterministic, evenly-spaced subsample of pairs per split so the number
-can be produced within a compute budget, at the cost of reporting over a subset
-of pairs (the token set scored on each pair is unchanged).
+Each scored position is scored on its training-window trailing context (its
+trailing ``context_window`` tokens, the trainer's ``seq_len``), evaluated in
+batches so a long sequence takes a handful of forward passes rather than one per
+token. A duet pair is tens of thousands of tokens, so scoring every pair in a
+split is still many hours of CPU; ``--max-pairs`` scores a deterministic,
+evenly-spaced subsample of pairs per split so the number can be produced within a
+compute budget, at the cost of reporting over a subset of pairs (the token set
+scored on each pair is unchanged).
 
 Example::
 
     python scripts/score_m1_nll.py --checkpoint "$RUNS_DIR/m1-duet-001/checkpoints/step_5000.ckpt" \
-        --dataset "$RUNS_DIR/m1_duet_pairs_nll" --max-pairs 60
+        --dataset "$RUNS_DIR/m1_duet_pairs_nll" --max-pairs 60 --window 256
 """
 
 from __future__ import annotations
@@ -73,6 +74,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--window",
+        type=int,
+        default=None,
+        help=(
+            "trailing context tokens each position is scored on; must equal the "
+            "training window (seq_len) the model trained on, because the model "
+            "learned absolute positions only over 0..seq_len (default: the "
+            "seq_len recorded in the checkpoint, else max_seq_len). The documented "
+            "m1-duet checkpoint predates that record and must be scored with "
+            "--window 256."
+        ),
+    )
+    parser.add_argument(
         "--out",
         help="optional path to write the JSON report (printed to stdout regardless)",
     )
@@ -100,7 +114,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     dataset = Path(os.path.expanduser(os.path.expandvars(args.dataset)))
 
-    scorer = M1NLLScorer.from_checkpoint(args.checkpoint)
+    scorer = M1NLLScorer.from_checkpoint(args.checkpoint, context_window=args.window)
 
     nlls: dict[str, dict[str, float | int]] = {}
     pair_counts: dict[str, int] = {}
@@ -136,6 +150,7 @@ def main(argv: list[str] | None = None) -> int:
         "dataset": str(dataset),
         "vocab_size": len(scorer.vocab),
         "max_seq_len": scorer.max_seq_len,
+        "context_window": scorer.context_window,
         "max_pairs": args.max_pairs,
         "pairs": pair_counts,
         "scored_pairs": scored_pairs,

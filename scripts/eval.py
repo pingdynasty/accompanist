@@ -32,6 +32,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="run history index file (default: <out>/history.jsonl)",
     )
     parser.add_argument("--baseline", help="baseline file of reference values/ranges")
+    parser.add_argument(
+        "--context-window",
+        type=int,
+        default=None,
+        help=(
+            "trailing tokens a trained model is shown when decoding; must match "
+            "the training window (seq_len) because the model learned absolute "
+            "positions only over 0..seq_len (default: the seq_len recorded in the "
+            "checkpoint, else max_seq_len). The documented m1-duet checkpoint "
+            "predates that record and must be evaluated with --context-window 256."
+        ),
+    )
     return parser.parse_args(argv)
 
 
@@ -56,6 +68,7 @@ def main(argv: list[str] | None = None) -> int:
         out_dir=out_root,
         history_path=history,
         baseline_path=args.baseline,
+        context_window=args.context_window,
     )
     print(f"eval: wrote {result.report_path}")
     for name in sorted(result.results):

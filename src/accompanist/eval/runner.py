@@ -50,8 +50,9 @@ def evaluate_checkpoint(
     out_dir: str | Path,
     history_path: str | Path,
     baseline_path: str | Path | None = None,
+    context_window: int | None = None,
 ) -> EvaluationResult:
-    ckpt = load_checkpoint(checkpoint_path)
+    ckpt = load_checkpoint(checkpoint_path, context_window=context_window)
     onsets = _collect_onsets(ckpt)
 
     chart = None

@@ -33,29 +33,41 @@ is identical to the baselines' by construction, cross-checked in the tests again
 
 Context window
 --------------
-The model has a bounded context (``max_seq_len``). A position is scored from the
-``max_seq_len`` tokens ending just before it, never more, so no scored position
-sees beyond the model's context. When a sequence fits in the context the whole
-sequence is run once and the per-position logits are read off directly; the causal
-attention guarantees a position's logits depend only on earlier tokens, so a
-position's NLL never depends on later tokens either way.
+The model has a bounded context (``max_seq_len``), but the window it is *scored*
+on is the training window ``context_window`` (the trainer's ``seq_len``), which
+may be shorter. This matters because the model uses **learned absolute** position
+embeddings: training re-bases every window to absolute position 0 and uses
+windows of only ``seq_len`` tokens (the ``m1_duet`` run trained ``seq_len`` 256
+inside ``max_seq_len`` 512), so the model only ever saw absolute positions
+``0 .. seq_len``. Scoring a position from a longer trailing window re-bases it so
+the predicted token falls on an absolute position the model never trained on,
+whose positional embedding is untrained noise; the resulting logits are garbage
+and the NLL exceeds a uniform distribution's. So a position is scored from the
+``context_window`` tokens ending just before it — the same window length, and so
+the same absolute read position, as training. ``context_window`` defaults to the
+training ``seq_len`` recorded in the checkpoint, falling back to ``max_seq_len``
+for older checkpoints that do not record it (overridable per call). When a
+sequence fits in the window the whole sequence is run once and the per-position
+logits are read off directly; the causal attention guarantees a position's logits
+depend only on earlier tokens, so a position's NLL never depends on later tokens
+either way.
 
 Making long sequences tractable
 -------------------------------
-A duet pair is tens of thousands of tokens, far longer than the context, so most
-scored positions sit past the first ``max_seq_len`` tokens and each needs its own
-trailing-``max_seq_len`` window (the model uses learned absolute positions, so a
-window cannot be shared across positions without changing what each position
+A duet pair is tens of thousands of tokens, far longer than the window, so most
+scored positions sit past the first ``context_window`` tokens and each needs its
+own trailing-``context_window`` window (the model uses learned absolute positions,
+so a window cannot be shared across positions without changing what each position
 attends to). Scoring one window per position with a separate forward pass is
 correct but runs a forward pass per token. :meth:`M1NLLScorer.token_nlls` keeps
 exactly the same per-position windows but evaluates them in batches: the scored
-positions within the first ``max_seq_len`` tokens are read from a single forward
-pass over the leading prefix, and the remaining positions are grouped into
+positions within the first ``context_window`` tokens are read from a single
+forward pass over the leading prefix, and the remaining positions are grouped into
 batches of fixed-length windows and run together. The context each position sees
-is unchanged (its trailing ``max_seq_len`` tokens), so the per-token NLLs are the
-same as the one-window-per-position path within float tolerance; only the number
-of forward passes drops. :meth:`token_nll_at` is kept as the reference path the
-batched path is checked against.
+is unchanged (its trailing ``context_window`` tokens), so the per-token NLLs are
+the same as the one-window-per-position path within float tolerance; only the
+number of forward passes drops. :meth:`token_nll_at` is kept as the reference path
+the batched path is checked against.
 """
 
 from __future__ import annotations
@@ -134,6 +146,7 @@ class M1NLLScorer:
         vocab: Vocabulary,
         *,
         max_seq_len: int,
+        context_window: int | None = None,
         config: TokenizerConfig | None = None,
         accompaniment_voice: int = ACCOMPANIMENT_VOICE,
         batch_size: int = 256,
@@ -142,17 +155,31 @@ class M1NLLScorer:
             raise ValueError("max_seq_len must be >= 1")
         if batch_size < 1:
             raise ValueError("batch_size must be >= 1")
+        window = max_seq_len if context_window is None else int(context_window)
+        if not 1 <= window <= max_seq_len:
+            raise ValueError("context_window must be in 1..max_seq_len")
         self.net = net
         self.vocab = vocab
         self.max_seq_len = max_seq_len
+        self.context_window = window
         self.config = config
         self.accompaniment_voice = accompaniment_voice
         self.batch_size = batch_size
         net.eval()
 
     @classmethod
-    def from_checkpoint(cls, path: str | Path) -> M1NLLScorer:
-        """Load a trained-format checkpoint and wrap its model for scoring."""
+    def from_checkpoint(
+        cls, path: str | Path, *, context_window: int | None = None
+    ) -> M1NLLScorer:
+        """Load a trained-format checkpoint and wrap its model for scoring.
+
+        The trailing window each token is scored on is ``context_window`` when
+        given, else the training ``seq_len`` recorded in the checkpoint, else
+        ``max_seq_len`` for checkpoints that predate that record. It must match the
+        window the model trained on: the model learned absolute positions only over
+        ``0 .. seq_len``, so a longer window scores tokens at untrained positions
+        and the NLL is meaningless.
+        """
         checkpoint = load_checkpoint(path)
         model = checkpoint.model
         if not isinstance(model, TrainedAccompanist):
@@ -165,10 +192,14 @@ class M1NLLScorer:
             raise ValueError(
                 "checkpoint tokenizer vocabulary does not match the model vocab size"
             )
+        if context_window is None:
+            recorded = checkpoint.meta.get("train_seq_len")
+            context_window = int(recorded) if recorded else None
         return cls(
             model.net,
             vocab,
             max_seq_len=model.max_seq_len,
+            context_window=context_window,
             config=checkpoint.config,
         )
 
@@ -181,15 +212,15 @@ class M1NLLScorer:
     def target_logprobs_at(self, ids: Sequence[int], pos: int) -> list[float]:
         """Full-vocabulary log-softmax distribution predicting the token at ``pos``.
 
-        The context is the up-to-``max_seq_len`` tokens ending at ``pos - 1``; the
-        returned vector is ``log_softmax`` over the whole vocabulary, so its
+        The context is the up-to-``context_window`` tokens ending at ``pos - 1``;
+        the returned vector is ``log_softmax`` over the whole vocabulary, so its
         exponential sums to one. ``-result[ids[pos]]`` is the token's NLL.
         """
         import torch
 
         if not 1 <= pos < len(ids):
             raise IndexError("pos must be a scorable position in range(1, len(ids))")
-        begin = max(0, pos - self.max_seq_len)
+        begin = max(0, pos - self.context_window)
         window = [int(t) for t in ids[begin:pos]]
         with torch.no_grad():
             logits = self.net(torch.tensor([window], dtype=torch.long))[0, -1, :]
@@ -206,8 +237,8 @@ class M1NLLScorer:
         Equivalent to ``[self.token_nll_at(ids, pos) for pos in
         self.accompaniment_indices(ids)]`` but evaluated in batches so a long
         sequence takes a handful of forward passes instead of one per token. Each
-        scored position still sees exactly its trailing ``max_seq_len`` tokens:
-        positions within the first ``max_seq_len`` tokens are read from one
+        scored position still sees exactly its trailing ``context_window`` tokens:
+        positions within the first ``context_window`` tokens are read from one
         forward pass over the leading prefix (their full causal context), and
         later positions are grouped into batches of their own fixed-length
         trailing windows. Results match the per-position path within float
@@ -218,7 +249,7 @@ class M1NLLScorer:
         indices = self.accompaniment_indices(ids)
         if not indices:
             return []
-        ml = self.max_seq_len
+        ml = self.context_window
         id_tensor = torch.tensor([int(t) for t in ids], dtype=torch.long)
         nll: dict[int, float] = {}
 
