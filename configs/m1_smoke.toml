@@ -1,0 +1,31 @@
+# M1 smoke-run config: a short MPS run that proves start, checkpoint, resume and
+# eval end to end before any long run (PH3). It drives the "m1" trainer on a small
+# real dataset built by scripts/build_m1_dataset.py.
+#
+# The model dimensions give ~3.3M parameters at the default tokenizer vocabulary,
+# inside the DEL4 2-10M target. The run caps on wall-clock (--max-minutes), so the
+# step count is deliberately large and training stops at the cap with a resumable
+# checkpoint.
+#
+# The dataset path expands environment variables, so build the dataset to the
+# matching location first:
+#   python scripts/build_m1_dataset.py --out "$RUNS_DIR/m1_smoke_dataset" --limit-filobass 8
+model = "m1"
+steps = 200000
+seed = 0
+
+# Trainer extras (see accompanist.training.trainer.M1Trainer).
+dataset = "$RUNS_DIR/m1_smoke_dataset"
+device = "mps"
+d_model = 256
+n_layers = 4
+n_heads = 4
+d_ff = 1024
+max_seq_len = 512
+seq_len = 256
+batch_size = 16
+lr = 3e-4
+weight_decay = 0.01
+grad_clip = 1.0
+eval_key_tonic = 0
+eval_key_mode = "major"

@@ -12,7 +12,14 @@ from __future__ import annotations
 
 from .config import TrainConfig
 from .runner import RunPaths, read_status, run_training
-from .trainer import DummyTrainer, Trainer, build_trainer, register
+from .trainer import (
+    TRAINED_FORMAT,
+    DummyTrainer,
+    M1Trainer,
+    Trainer,
+    build_trainer,
+    register,
+)
 
 __all__ = [
     "TrainConfig",
@@ -21,6 +28,8 @@ __all__ = [
     "read_status",
     "Trainer",
     "DummyTrainer",
+    "M1Trainer",
+    "TRAINED_FORMAT",
     "build_trainer",
     "register",
 ]
