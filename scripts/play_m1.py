@@ -1,0 +1,124 @@
+"""Command-line entry point for the M1 duet demo (DEL7).
+
+Choose a key, tempo, feel and the voice the accompanist plays, count in, play a
+duet and record it as multitrack MIDI. Run with ``--help`` for all options; the
+README "Playable demo" section is the full walkthrough.
+
+Offline (the default) a scripted performer drives the session headlessly. With
+``LIVE_MIDI=1`` and no ``--performer``, a real performer plays through the
+virtual ports the engine owns.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
+from accompanist.baseline import Key  # noqa: E402
+from accompanist.demo import (  # noqa: E402
+    DEFAULT_PERFORMER,
+    DEFAULT_VOICE,
+    VOICES,
+    DemoSettings,
+    key_display_name,
+    run_session,
+    write_recording,
+)
+from accompanist.engine.live import live_enabled  # noqa: E402
+from accompanist.engine.performers import PERFORMERS  # noqa: E402
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="play_m1",
+        description="Play and record an M1 duet against the rule-based accompanist.",
+    )
+    parser.add_argument(
+        "--key", default="C major", help='key, e.g. "C major", "Eb minor", "G" (default: C major)'
+    )
+    parser.add_argument(
+        "--tempo", type=float, default=120.0, help="tempo in BPM (default: 120)"
+    )
+    parser.add_argument(
+        "--feel",
+        type=float,
+        default=0.5,
+        help="swing amount in [0, 1], 0 straight to 1 fully swung (default: 0.5)",
+    )
+    parser.add_argument(
+        "--voice",
+        choices=sorted(VOICES),
+        default=DEFAULT_VOICE,
+        help=f"the voice/role the accompanist plays (default: {DEFAULT_VOICE})",
+    )
+    parser.add_argument(
+        "--bars", type=int, default=4, help="bars to play after the count-in (default: 4)"
+    )
+    parser.add_argument(
+        "--count-in", type=int, default=1, help="count-in length in bars (default: 1)"
+    )
+    parser.add_argument(
+        "--performer",
+        choices=sorted(PERFORMERS),
+        default=None,
+        help=(
+            "scripted performer to play against offline "
+            f"(default: {DEFAULT_PERFORMER}); ignored on the live path"
+        ),
+    )
+    parser.add_argument(
+        "--out", default=None, help="output MIDI path (default: ./m1-demo.mid)"
+    )
+    return parser
+
+
+def _output_path(arg: str | None) -> Path:
+    if arg:
+        return Path(arg)
+    runs_dir = os.environ.get("RUNS_DIR")
+    if runs_dir:
+        return Path(runs_dir) / "demo" / "m1-demo.mid"
+    return Path("m1-demo.mid")
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    settings = DemoSettings(
+        key=Key.parse(args.key),
+        bpm=args.tempo,
+        swing=args.feel,
+        voice=args.voice,
+        num_bars=args.bars,
+        count_in_bars=args.count_in,
+    )
+    out = _output_path(args.out)
+
+    live = live_enabled() and args.performer is None
+    if live:
+        print("LIVE_MIDI: opening virtual ports; play when the count-in ends.")
+        recording = run_session(settings)
+    else:
+        performer = args.performer or DEFAULT_PERFORMER
+        if live_enabled():
+            print(f"LIVE_MIDI set but --performer {performer!r} given: running offline.")
+        recording = run_session(settings, performer=performer)
+
+    path = write_recording(recording, out)
+    print(
+        f"Recorded {key_display_name(settings.key)} at {settings.bpm} BPM, "
+        f"feel {settings.swing}, voice {settings.voice}:"
+    )
+    print(f"  count-in notes:    {len(recording.count_in)}")
+    print(f"  performer notes:   {len(recording.performer)}")
+    print(f"  accompaniment:     {len(recording.accompaniment)}")
+    print(f"  MIDI:              {path}")
+    print(f"  sidecar:           {path.with_suffix('.json')}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

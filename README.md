@@ -31,3 +31,50 @@ Datasets live in `$DATA_DIR` (outside this repo) and are never committed. They a
 fetched or read only through the scripts under `scripts/` (DEL1), each recording
 its source's licence next to the data. Checkpoints and run outputs go to
 `$RUNS_DIR`.
+
+## Playable demo
+
+A command-line app plays and records an M1 duet: you choose a key, tempo, feel
+(swing) and the voice the accompanist plays; it counts you in, plays against you,
+and records the session as a multitrack MIDI file (performer and accompaniment on
+their own tracks) with the key, tempo and feel in the file and a JSON sidecar.
+The accompanist is the rule-based baseline; it is a pluggable engine Responder,
+so a trained M1 checkpoint can replace it later without changing the app.
+
+### Offline (no keyboard)
+
+A scripted performer plays the part, so the whole session runs headless with no
+MIDI hardware and no network. This is also what `make demo` runs.
+
+```sh
+make demo
+# or, with choices:
+python scripts/play_m1.py --key "Eb major" --tempo 132 --feel 0.6 \
+    --voice tenor --bars 4 --count-in 1 --performer arpeggio --out session.mid
+```
+
+- `--key` a key like `C major`, `Eb minor` or just `G` (major is assumed).
+- `--tempo` beats per minute.
+- `--feel` swing amount in `[0, 1]`: `0` straight, `1` fully swung.
+- `--voice` which register the accompanist plays: `bass`, `tenor` or `alto`.
+- `--bars` bars to play after the count-in; `--count-in` the count-in length in bars.
+- `--performer` the scripted performer to play against offline (e.g. `scale`,
+  `arpeggio`, `busy_solo`); see `scripts/play_m1.py --help` for the full list.
+- `--out` the output MIDI path. The key, tempo and feel are also written to a
+  `.json` sidecar next to it.
+
+### Live (MIDI keyboard)
+
+With `LIVE_MIDI=1` and no `--performer`, the app opens the virtual MIDI ports the
+engine creates and plays against a real performer. It only ever uses the virtual
+ports it creates; it never opens or sends to the hardware devices attached to the
+machine. Connect your keyboard to the `accompanist performer in` port and your
+synth to the `accompanist out` port, then:
+
+```sh
+LIVE_MIDI=1 python scripts/play_m1.py --key "C major" --tempo 120 --feel 0.5 \
+    --voice bass --bars 8 --out session.mid
+```
+
+Play once the count-in ends; the session records for `--bars` bars.
+
