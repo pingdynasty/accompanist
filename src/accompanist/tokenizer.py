@@ -40,15 +40,40 @@ for model batching and are never produced by :meth:`Tokenizer.encode`.
 
 Milestone 2
 -----------
-``CHORD`` (a chart chord label per beat) and ``CHORUS`` (the chorus index within
-the form) are defined in the vocabulary so M2 has room for a chord chart and form
-tracking. M1 neither emits nor consumes them; there is no loader for them yet.
+M2 layers a chord chart, form tracking and several named parts over the same
+grid. The additions are the ``CHORD`` (a chart chord label per beat), ``CHORUS``
+(the chorus index within the form) and ``PART`` (a named part tag) token types,
+and a multi-part per-tick layout emitted by :meth:`Tokenizer.encode_parts` and
+read back by :meth:`Tokenizer.decode_parts`::
+
+    BAR  CHORUS(k)
+      POSITION(p)
+        CHORD(label)                 # at each beat, anticipatory: the chord for
+                                     #   the beat about to be played
+        PART(performer) VOICE(v) <event> ...   # fixed order: performer, then
+        PART(bass)      VOICE(v) <event> ...   #   bass, piano, drums, melodic
+        PART(piano)     VOICE(v) <event> ...   #   voice (whichever are present)
+        PART(drums)     VOICE(v) <event> ...
+      POSITION(p+1)
+        ...
+
+Voices are part-local: ``VOICE`` restarts at 0 within each ``PART`` block, so the
+``VOICE`` range (``num_voices``, the maximum voices in any one part) is reused
+across parts rather than summed over them. The layout is emit-only-sounding: a
+part emits a voice block only for voices that have an onset or are sustaining at
+that tick, so there are no ``REST`` tokens in the M2 stream and the per-tick cost
+is proportional to how much is actually playing. Decode treats an absent voice
+(and an absent part) as a rest.
+
+M1 is unchanged: :meth:`encode`/:meth:`decode` still produce and read the
+single-stream layout, and a config with no ``part_names`` (and no ``chord_labels``
+or ``max_choruses``) yields exactly the M1 vocabulary and ids.
 """
 
 from __future__ import annotations
 
 from collections import namedtuple
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 
@@ -58,6 +83,7 @@ __all__ = [
     "TokenType",
     "Token",
     "Note",
+    "MultiPartScore",
     "TokenizerConfig",
     "Vocabulary",
     "Tokenizer",
@@ -79,14 +105,16 @@ class TokenType(Enum):
     PITCH = "PITCH"
     VELOCITY = "VELOCITY"
     MICRO = "MICRO"
-    # Reserved for Milestone 2 (chord chart and form); not emitted at M1.
+    # Reserved for Milestone 2 (chord chart, form and named parts).
     CHORD = "CHORD"
     CHORUS = "CHORUS"
+    PART = "PART"
 
 
 # A structured token. ``value`` is an int index for parameterised types
-# (POSITION, VOICE, PITCH, VELOCITY, MICRO, CHORUS), a str label for CHORD, and
-# None for the markers (BAR, REST, HOLD, NOTE, PAD, BOS, EOS).
+# (POSITION, VOICE, PITCH, VELOCITY, MICRO, CHORUS), a str label for CHORD, a str
+# part name for PART, and None for the markers (BAR, REST, HOLD, NOTE, PAD, BOS,
+# EOS).
 Token = namedtuple("Token", ["type", "value"], defaults=[None])
 
 
@@ -103,6 +131,25 @@ class Note:
     start: float
     end: float
     voice: int = 0
+
+
+@dataclass
+class MultiPartScore:
+    """A multi-part musical fragment for the M2 layout.
+
+    ``parts`` maps a part name (which must be one of the tokenizer's configured
+    ``part_names``) to that part's notes in beats; voices within a part are
+    part-local and are assigned automatically when the notes all carry voice 0,
+    exactly as single-stream encoding does. ``chords`` maps an absolute beat index
+    (0 = the first beat of bar 0) to a chord label drawn from the configured
+    ``chord_labels``; ``choruses`` maps an absolute bar index to its chorus number.
+    Both are optional and may be sparse; a beat or bar with no entry simply emits
+    no ``CHORD``/``CHORUS`` token.
+    """
+
+    parts: dict[str, list[Note]] = field(default_factory=dict)
+    chords: dict[int, str] = field(default_factory=dict)
+    choruses: dict[int, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -122,10 +169,13 @@ class TokenizerConfig:
     # Signed microtiming resolution: a note's onset residual spans at most half a
     # grid step and is quantised to one of ``microtiming_bins`` levels each side.
     microtiming_bins: int = 8
-    # Milestone-2 reservations. The chord labels are a reserved slot list; M1
-    # leaves them unused.
+    # Milestone-2 reservations. The chord labels and part names are reserved slot
+    # lists and the chorus count a reserved range; M1 leaves them unused. A single
+    # ``num_voices`` is the maximum voices in any one part (part-local), not the
+    # sum across parts.
     chord_labels: tuple[str, ...] = ()
     max_choruses: int = 0
+    part_names: tuple[str, ...] = ()
     # Pulses per quarter note used when writing MIDI back out.
     ticks_per_beat: int = 480
 
@@ -142,6 +192,8 @@ class TokenizerConfig:
             raise ValueError("velocity_bins must be >= 1")
         if self.microtiming_bins < 1:
             raise ValueError("microtiming_bins must be >= 1")
+        if len(set(self.part_names)) != len(self.part_names):
+            raise ValueError("part_names must be unique")
 
     @property
     def steps_per_bar(self) -> int:
@@ -192,6 +244,8 @@ class Vocabulary:
             self._add(Token(TokenType.CHORD, label))
         for ch in range(c.max_choruses):
             self._add(Token(TokenType.CHORUS, ch))
+        for name in c.part_names:
+            self._add(Token(TokenType.PART, name))
 
     def __len__(self) -> int:
         return len(self._to_token)
@@ -449,12 +503,195 @@ class Tokenizer:
         notes.sort(key=lambda x: (x.start, x.pitch))
         return notes
 
-    # -- id convenience ---------------------------------------------------
+    # -- multi-part (M2) --------------------------------------------------
+    def _part_grid(self, notes: list[Note], total_steps: int) -> list[list[_VoiceEvent]]:
+        """Build a per-voice, per-step event grid for one part's notes."""
+        c = self.config
+        notes = self._validate_notes(notes)
+        if notes and all(n.voice == 0 for n in notes):
+            notes = self._assign_voices(notes)
+        grid_notes, _ = self._to_grid(notes)
+        grid: list[list[_VoiceEvent]] = [
+            [_VoiceEvent("rest") for _ in range(total_steps)] for _ in range(c.num_voices)
+        ]
+        for gn in grid_notes:
+            if gn.voice >= c.num_voices:
+                raise ValueError(f"voice {gn.voice} exceeds num_voices={c.num_voices}")
+            grid[gn.voice][gn.onset_step] = _VoiceEvent(
+                "onset", gn.pitch, self._velocity_to_bin(gn.velocity), gn.micro
+            )
+            for s in range(gn.onset_step + 1, gn.end_step):
+                grid[gn.voice][s] = _VoiceEvent("hold")
+        return grid
+
+    def encode_parts(self, score: MultiPartScore) -> list[Token]:
+        """Encode a multi-part score to the flat M2 token stream.
+
+        Parts are emitted in the fixed order of ``config.part_names`` at every
+        tick, each as a ``PART`` tag followed by its sounding voices (part-local
+        ``VOICE`` indices). Only voices with an onset or a sustain are emitted;
+        a silent voice, and a part with nothing sounding, produce no tokens.
+        ``CHORD`` is emitted at each beat and ``CHORUS`` at each bar for which the
+        score supplies a label.
+        """
+        c = self.config
+        if not c.part_names:
+            raise ValueError("encode_parts requires a config with part_names set")
+        spb = c.steps_per_beat
+        spbar = c.steps_per_bar
+
+        for name in score.parts:
+            if name not in c.part_names:
+                raise ValueError(f"unknown part {name!r}; not in part_names")
+
+        # Extent: the longest part, plus any form position the chart reaches.
+        total_steps = 0
+        for notes in score.parts.values():
+            _, steps = self._to_grid(self._validate_notes(notes))
+            total_steps = max(total_steps, steps)
+        if score.chords:
+            total_steps = max(total_steps, (max(score.chords) + 1) * spb)
+        if score.choruses:
+            total_steps = max(total_steps, (max(score.choruses) + 1) * spbar)
+        if total_steps % spbar != 0:
+            total_steps += spbar - (total_steps % spbar)
+
+        part_grids = {
+            name: self._part_grid(notes, total_steps)
+            for name, notes in score.parts.items()
+        }
+
+        tokens: list[Token] = []
+        for step in range(total_steps):
+            if step % spbar == 0:
+                bar_index = step // spbar
+                tokens.append(Token(TokenType.BAR))
+                if bar_index in score.choruses:
+                    tokens.append(Token(TokenType.CHORUS, score.choruses[bar_index]))
+            tokens.append(Token(TokenType.POSITION, step % spbar))
+            if step % spb == 0:
+                beat_index = step // spb
+                if beat_index in score.chords:
+                    tokens.append(Token(TokenType.CHORD, score.chords[beat_index]))
+            for name in c.part_names:
+                grid = part_grids.get(name)
+                if grid is None:
+                    continue
+                active = [
+                    (v, grid[v][step])
+                    for v in range(c.num_voices)
+                    if grid[v][step].kind != "rest"
+                ]
+                if not active:
+                    continue
+                tokens.append(Token(TokenType.PART, name))
+                for v, ev in active:
+                    tokens.append(Token(TokenType.VOICE, v))
+                    if ev.kind == "hold":
+                        tokens.append(Token(TokenType.HOLD))
+                    else:
+                        tokens.append(Token(TokenType.NOTE))
+                        tokens.append(Token(TokenType.PITCH, ev.pitch))
+                        tokens.append(Token(TokenType.VELOCITY, ev.velocity))
+                        tokens.append(Token(TokenType.MICRO, ev.micro))
+        return tokens
+
+    def decode_parts(self, tokens: list[Token]) -> MultiPartScore:
+        """Decode an M2 token stream back to a multi-part score.
+
+        A voice's note runs from its ``NOTE`` onset through its ``HOLD`` ticks; a
+        tick with no token for a voice is a rest, so an absent voice (or part)
+        contributes nothing. ``CHORD`` and ``CHORUS`` tokens are collected back
+        into the score's ``chords`` and ``choruses`` maps.
+        """
+        c = self.config
+        spb = c.steps_per_beat
+        spbar = c.steps_per_bar
+        bar_index = -1
+        position = 0
+        current_part: str | None = None
+        current_voice = 0
+        open_notes: dict[tuple[str | None, int], _GridNote] = {}
+        parts: dict[str, list[Note]] = {}
+        chords: dict[int, str] = {}
+        choruses: dict[int, int] = {}
+
+        def step_of() -> int:
+            return max(bar_index, 0) * spbar + position
+
+        def close(key: tuple[str | None, int]) -> None:
+            gn = open_notes.pop(key, None)
+            if gn is None:
+                return
+            pname, v = key
+            start = gn.onset_step / spb + self._bin_to_micro_beats(gn.micro)
+            parts.setdefault(pname, []).append(
+                Note(gn.pitch, gn.velocity, start, gn.end_step / spb, v)
+            )
+
+        i = 0
+        n = len(tokens)
+        while i < n:
+            tok = tokens[i]
+            t = tok.type
+            if t in (TokenType.PAD, TokenType.BOS, TokenType.EOS):
+                i += 1
+            elif t == TokenType.BAR:
+                bar_index += 1
+                i += 1
+            elif t == TokenType.CHORUS:
+                choruses[max(bar_index, 0)] = tok.value
+                i += 1
+            elif t == TokenType.POSITION:
+                position = tok.value
+                i += 1
+            elif t == TokenType.CHORD:
+                chords[step_of() // spb] = tok.value
+                i += 1
+            elif t == TokenType.PART:
+                current_part = tok.value
+                i += 1
+            elif t == TokenType.VOICE:
+                current_voice = tok.value
+                i += 1
+            elif t == TokenType.HOLD:
+                gn = open_notes.get((current_part, current_voice))
+                if gn is not None:
+                    gn.end_step = step_of() + 1
+                i += 1
+            elif t == TokenType.NOTE:
+                key = (current_part, current_voice)
+                close(key)
+                open_notes[key] = _GridNote(
+                    pitch=tokens[i + 1].value,
+                    velocity=self._bin_to_velocity(tokens[i + 2].value),
+                    onset_step=step_of(),
+                    end_step=step_of() + 1,
+                    micro=tokens[i + 3].value,
+                    voice=current_voice,
+                )
+                i += 4
+            elif t == TokenType.REST:
+                close((current_part, current_voice))
+                i += 1
+            else:
+                i += 1
+        for key in list(open_notes):
+            close(key)
+        for name in parts:
+            parts[name].sort(key=lambda x: (x.start, x.pitch))
+        return MultiPartScore(parts=parts, chords=chords, choruses=choruses)
     def encode_ids(self, notes: list[Note]) -> list[int]:
         return self.vocab.encode_ids(self.encode(notes))
 
     def decode_ids(self, ids: list[int]) -> list[Note]:
         return self.decode(self.vocab.decode_ids(ids))
+
+    def encode_parts_ids(self, score: MultiPartScore) -> list[int]:
+        return self.vocab.encode_ids(self.encode_parts(score))
+
+    def decode_parts_ids(self, ids: list[int]) -> MultiPartScore:
+        return self.decode_parts(self.vocab.decode_ids(ids))
 
     # -- MIDI I/O ---------------------------------------------------------
     def read_midi(self, path: str | Path) -> list[Note]:
