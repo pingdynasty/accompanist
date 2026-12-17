@@ -1,0 +1,4 @@
+drummer,session,id,style,bpm,beat_type,time_signature,midi_filename,audio_filename,duration,split
+drummer1,drummer1/session1,drummer1/session1/1,rock,120,beat,4-4,drummer1/session1/1_rock_120_beat_4-4.mid,,4.0,train
+drummer2,drummer2/session1,drummer2/session1/2,jazz/swing,140,beat,4-4,drummer2/session1/2_jazz-swing_140_beat_4-4.mid,,3.43,test
+drummer3,drummer3/session1,drummer3/session1/3,funk/groove1,100,beat,4-4,drummer3/session1/3_funk-groove1_100_beat_4-4.mid,,4.8,validation
