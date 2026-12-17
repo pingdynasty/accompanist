@@ -17,6 +17,13 @@ from .metrics import (
     model_free_metrics,
 )
 from .model import Checkpoint, StubAccompanist, load_checkpoint, save_stub_checkpoint
+from .reference import (
+    DEFAULT_REFERENCE_PATH,
+    load_reference,
+    reference_baseline,
+    source_statistics,
+    summarize,
+)
 from .runner import EvaluationResult, evaluate_checkpoint
 from .sequences import OnsetEvent, iter_onsets
 from .theory import Key
@@ -36,4 +43,9 @@ __all__ = [
     "save_stub_checkpoint",
     "EvaluationResult",
     "evaluate_checkpoint",
+    "DEFAULT_REFERENCE_PATH",
+    "load_reference",
+    "reference_baseline",
+    "source_statistics",
+    "summarize",
 ]
