@@ -40,3 +40,19 @@ table whose `player` column names the bassist. Regenerate it with
 - `Tune-Two` — a second two-bar bass line with no score file and no
   `note_data.csv` row, so it loads with a tokenized sequence but no tempo or
   bassist.
+
+## jazzsamba/
+
+A miniature stand-in for the JazzSAMBA dataset, used by the loader tests so they
+need no `$DATA_DIR`. It mirrors the real layout: a `songs.csv` catalog and AMT
+stems named `<instrument>.transcribed.derived.mid` under
+`async/songs/<basename>/{preferred,alternate}/`. Regenerate it with
+`python make_jazzsamba_fixture.py`.
+
+- `00-blue_bossa` — a catalog row with a tempo (160 bpm, 4/4, not swung) and
+  `bass` and `trumpet` AMT stems in its preferred take plus a `bass` stem in its
+  alternate take. A ground-truth `piano.mid` sits beside the preferred stems and
+  an `extras/` saxophone stem beside the song, neither of which the loader reads.
+- `01-so_what` — a catalog row leaving its tempo blank (swung), with a
+  `saxophone_alto` AMT stem whose five simultaneous notes exceed the voice budget
+  so the loader's polyphony fit drops the surplus.
