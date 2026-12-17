@@ -1,27 +1,68 @@
 """Evaluate a checkpoint and write a report (DEL6).
 
-One command evaluates a checkpoint on a fixed split and writes a report comparing
-it with the baseline and previous runs.
+Runs the model-free evaluation suite on a checkpoint over the scripted
+performances and writes ``report.md`` and ``metrics.json``, comparing the run
+with a baseline (if supplied) and with previous runs from the history index.
 
-Not implemented yet.
+Run outputs that are not fixtures go under ``$RUNS_DIR/eval/`` and are never
+committed. Pass ``--out`` to write elsewhere (the smoke test uses a temp dir).
 """
 
+from __future__ import annotations
+
 import argparse
+import os
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
+from accompanist.eval import evaluate_checkpoint  # noqa: E402
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Evaluate an accompanist checkpoint.")
-    parser.add_argument("--checkpoint", help="checkpoint to evaluate")
-    parser.add_argument("--split", default="test", help="data split to evaluate on")
-    parser.add_argument("--out", help="report output path")
+    parser.add_argument("--checkpoint", required=True, help="checkpoint directory to evaluate")
+    parser.add_argument(
+        "--out",
+        help="output directory for the run (default: $RUNS_DIR/eval)",
+    )
+    parser.add_argument(
+        "--history",
+        help="run history index file (default: <out>/history.jsonl)",
+    )
+    parser.add_argument("--baseline", help="baseline file of reference values/ranges")
     return parser.parse_args(argv)
 
 
-def main() -> int:
-    parse_args()
-    print("eval: not implemented yet (DEL6); see GOALS.md in the loop repo")
-    return 1
+def _resolve_out(out: str | None) -> Path:
+    if out:
+        return Path(out)
+    runs_dir = os.environ.get("RUNS_DIR")
+    if not runs_dir:
+        raise SystemExit(
+            "no --out given and RUNS_DIR is not set; pass --out <dir> for the report"
+        )
+    return Path(runs_dir) / "eval"
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    out_root = _resolve_out(args.out)
+    history = Path(args.history) if args.history else out_root / "history.jsonl"
+
+    result = evaluate_checkpoint(
+        checkpoint_path=args.checkpoint,
+        out_dir=out_root,
+        history_path=history,
+        baseline_path=args.baseline,
+    )
+    print(f"eval: wrote {result.report_path}")
+    for name in sorted(result.results):
+        res = result.results[name]
+        value = "n/a" if not res.applicable or res.value is None else f"{res.value:.4f}"
+        print(f"  {name}: {value}")
+    return 0
 
 
 if __name__ == "__main__":
