@@ -1,0 +1,19 @@
+{
+  "split": "validation",
+  "synthetic_pairs": 2,
+  "real_pairs": 0,
+  "format": "accompanist-idseq-v1",
+  "tokenizer": {
+    "steps_per_beat": 4,
+    "beats_per_bar": 4,
+    "num_voices": 4,
+    "min_pitch": 21,
+    "max_pitch": 108,
+    "velocity_bins": 32,
+    "microtiming_bins": 8,
+    "chord_labels": [],
+    "max_choruses": 0,
+    "ticks_per_beat": 480
+  },
+  "num_sequences": 2
+}
