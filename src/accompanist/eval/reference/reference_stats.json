@@ -6,6 +6,53 @@
   },
   "schema": "accompanist-reference-stats/v1",
   "sources": {
+    "duet_bass": {
+      "kind": "bass",
+      "metrics": {
+        "in_key_rate": {
+          "high": 1.0,
+          "low": 0.758307,
+          "max": 1.0,
+          "mean": 0.90936,
+          "min": 0.143939,
+          "n": 378
+        },
+        "mean_microtiming": {
+          "high": -0.035156,
+          "low": -0.03556,
+          "max": -0.035156,
+          "mean": -0.035324,
+          "min": -0.036058,
+          "n": 378
+        },
+        "microtiming_spread": {
+          "high": 0.045489,
+          "low": 0.045387,
+          "max": 0.04561,
+          "mean": 0.045429,
+          "min": 0.045387,
+          "n": 378
+        },
+        "note_density": {
+          "high": 4.0,
+          "low": 4.0,
+          "max": 4.0,
+          "mean": 4.0,
+          "min": 4.0,
+          "n": 378
+        },
+        "offbeat_fraction": {
+          "high": 0.37931,
+          "low": 0.375,
+          "max": 0.384615,
+          "mean": 0.37679,
+          "min": 0.375,
+          "n": 378
+        }
+      },
+      "name": "M1 duet-pair accompaniment (Weimar+MMA bass)",
+      "sequence_count": 378
+    },
     "groove": {
       "kind": "drums",
       "metrics": {

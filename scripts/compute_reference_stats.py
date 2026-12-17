@@ -6,9 +6,15 @@ a per-source reference file the evaluation reads as its default baseline. This
 reads ``$DATA_DIR`` through the loaders, so it runs in a task, not in a gate.
 
 Sources covered here are the ones whose loaders exist: the Weimar Jazz Database
-(melodic) and the Groove MIDI Dataset (drums). Further sources (FiloBass,
+(melodic), the Groove MIDI Dataset (drums) and the duet-pair accompaniment
+(bass, built from Weimar charts rendered by MMA). Further sources (FiloBass,
 JazzSAMBA, Jazz Harmony Treebank) slot in as new ``sources`` entries without
 reshaping the file.
+
+The duet-bass source is a like-for-like in-key reference for the bass M1
+accompaniment: it reads the bass side of the duet-pair dataset (under
+``$RUNS_DIR``), not ``$DATA_DIR``, and scores each untransposed bass line against
+the key of the Weimar tune it was rendered from.
 """
 
 from __future__ import annotations
@@ -18,10 +24,12 @@ import bisect
 import json
 import os
 import sys
+from collections import defaultdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
+from accompanist.eval.duet_reference import duet_bass_statistics, unambiguous_keys  # noqa: E402
 from accompanist.eval.metrics import Chart  # noqa: E402
 from accompanist.eval.reference import REFERENCE_SCHEMA, source_statistics  # noqa: E402
 from accompanist.eval.sequences import OnsetEvent  # noqa: E402
@@ -29,6 +37,8 @@ from accompanist.eval.theory import Key, chord_pitch_classes, note_name_to_pc  #
 from accompanist.groove import load_groove  # noqa: E402
 from accompanist.tokenizer import Token, TokenizerConfig, TokenType  # noqa: E402
 from accompanist.weimar import load_solos  # noqa: E402
+
+DUET_SPLITS = ("train", "validation", "test")
 
 DEFAULT_OUT = (
     Path(__file__).resolve().parent.parent
@@ -188,8 +198,35 @@ def compute_groove(data_dir: Path, time_signature: str = "4-4") -> tuple[dict, i
     return stats, len(sequences)
 
 
+def weimar_title_keys(db_path: Path) -> dict[str, Key]:
+    """Map each Weimar tune title to its key, keeping only unambiguous titles.
+
+    A duet pair records the tune title, not the solo it came from, so a title
+    that appears with more than one key cannot be tied to a particular bass line
+    and is dropped (see :func:`unambiguous_keys`).
+    """
+    raw_by_title: dict[str, set[str]] = defaultdict(set)
+    for solo in load_solos(db_path):
+        title = solo.title.strip() or f"melid-{solo.melid}"
+        raw_by_title[title].add(solo.key)
+    return unambiguous_keys(raw_by_title, weimar_key)
+
+
+def compute_duet_bass(db_path: Path, duet_dir: Path) -> tuple[dict, dict]:
+    """Bass reference from the duet-pair accompaniment, keyed by the Weimar tune."""
+    tune_keys = weimar_title_keys(db_path)
+    split_dirs = [duet_dir / split for split in DUET_SPLITS if (duet_dir / split).is_dir()]
+    if not split_dirs:
+        raise SystemExit(f"no duet-pair splits found under {duet_dir}")
+    stats, selection = duet_bass_statistics(
+        split_dirs, tune_keys, name="M1 duet-pair accompaniment (Weimar+MMA bass)"
+    )
+    return stats, selection
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     data_dir = os.environ.get("DATA_DIR")
+    runs_dir = os.environ.get("RUNS_DIR")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--data-dir",
@@ -200,6 +237,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--out",
         default=str(DEFAULT_OUT),
         help="reference file to write (default: the committed reference)",
+    )
+    parser.add_argument(
+        "--duet-dir",
+        default=(str(Path(runs_dir) / "m1_duet_pairs") if runs_dir else None),
+        help="duet-pair dataset root for the bass reference (default: "
+        "$RUNS_DIR/m1_duet_pairs)",
     )
     return parser.parse_args(argv)
 
@@ -213,6 +256,12 @@ def main(argv: list[str] | None = None) -> int:
     weimar_stats, weimar_n = compute_weimar(data_dir / "wjazzd" / "wjazzd.db")
     groove_stats, groove_n = compute_groove(data_dir / "groove")
 
+    if not args.duet_dir:
+        raise SystemExit("no --duet-dir given and RUNS_DIR is not set")
+    duet_stats, duet_selection = compute_duet_bass(
+        data_dir / "wjazzd" / "wjazzd.db", Path(args.duet_dir)
+    )
+
     reference = {
         "schema": REFERENCE_SCHEMA,
         "grid": {
@@ -223,6 +272,7 @@ def main(argv: list[str] | None = None) -> int:
         "sources": {
             "weimar": weimar_stats,
             "groove": groove_stats,
+            "duet_bass": duet_stats,
         },
     }
 
@@ -233,6 +283,11 @@ def main(argv: list[str] | None = None) -> int:
     print(f"reference: wrote {out}")
     print(f"  weimar: {weimar_n} sequences, metrics {sorted(weimar_stats['metrics'])}")
     print(f"  groove: {groove_n} sequences, metrics {sorted(groove_stats['metrics'])}")
+    print(
+        f"  duet_bass: {duet_selection['bass_lines_scored']} bass lines "
+        f"({duet_selection['skipped_unknown_key']} untransposed pairs skipped for "
+        f"an unknown key), metrics {sorted(duet_stats['metrics'])}"
+    )
     return 0
 
 
