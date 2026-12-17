@@ -2,11 +2,13 @@
 
 The runner is model-agnostic: it drives any object implementing :class:`Trainer`,
 checkpointing and resuming it without knowing what it holds. A model registers a
-factory under a name that configs reference through ``model = "..."``. The real
-model registers its own trainer in a later task; the only trainer here is a tiny
-dummy that minimises a quadratic with plain gradient descent, deterministic and
-fast on CPU with no torch, GPU, MPS, MIDI or network, so the whole launch /
-checkpoint / resume loop can be exercised end to end.
+factory under a name that configs reference through ``model = "..."``:
+:class:`M1Trainer` under ``"m1"`` (the single-stream model) and
+:class:`M2Trainer` under ``"m2"`` (the multi-part band model, M1 over the band
+layout with rotary positions). The :class:`DummyTrainer` under ``"dummy"``
+minimises a quadratic with plain gradient descent, deterministic and fast on CPU
+with no torch, GPU, MPS, MIDI or network, so the whole launch / checkpoint /
+resume loop can be exercised end to end without a model.
 """
 
 from __future__ import annotations
@@ -16,12 +18,21 @@ import os
 import random
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Protocol
 
 from .config import TrainConfig
 
-__all__ = ["Trainer", "register", "build_trainer", "DummyTrainer", "M1Trainer", "TRAINED_FORMAT"]
+__all__ = [
+    "Trainer",
+    "register",
+    "build_trainer",
+    "DummyTrainer",
+    "M1Trainer",
+    "M2Trainer",
+    "TRAINED_FORMAT",
+]
 
 # The on-disk format of a trained-model checkpoint, shared with the evaluation
 # checkpoint loader so ``make eval`` can read what the trainer saves.
@@ -179,7 +190,7 @@ class M1Trainer:
     def __init__(self, config: TrainConfig) -> None:
         import torch
 
-        from accompanist.dataset import read_dataset, tokenizer_config_to_dict
+        from accompanist.dataset import read_dataset
         from accompanist.model import ModelConfig, build_model, num_parameters
         from accompanist.tokenizer import Token, TokenType, Vocabulary
 
@@ -200,7 +211,7 @@ class M1Trainer:
         self._grad_clip = float(extra.get("grad_clip", 1.0))
 
         self._tokenizer_config = dataset.config
-        self._tokenizer_meta = tokenizer_config_to_dict(dataset.config)
+        self._tokenizer_meta = self._build_tokenizer_meta(dataset.config)
         vocab = Vocabulary(dataset.config)
         vocab_size = len(vocab)
         self._pad_id = vocab.id_of(Token(TokenType.PAD))
@@ -218,12 +229,12 @@ class M1Trainer:
             dropout=float(extra.get("dropout", 0.0)),
             position=str(extra.get("position", "learned")),
         )
-        if self._seq_len + 1 > model_config.max_seq_len:
+        self._model_config = model_config
+        if model_config.position == "learned" and self._seq_len + 1 > model_config.max_seq_len:
             raise ValueError(
                 f"seq_len={self._seq_len} plus one exceeds max_seq_len="
                 f"{model_config.max_seq_len}"
             )
-        self._model_config = model_config
         self._model = build_model(model_config, seed=self._seed).to(self._device)
         self._param_count = num_parameters(self._model)
         self._optimizer = torch.optim.AdamW(
@@ -239,6 +250,17 @@ class M1Trainer:
             "tonic": int(extra.get("eval_key_tonic", 0)),
             "mode": str(extra.get("eval_key_mode", "major")),
         }
+
+    def _build_tokenizer_meta(self, config) -> dict:
+        """The tokenizer config as saved in the checkpoint, for the eval loader.
+
+        M1's single-stream vocabulary has no ``part_names``, so the plain
+        :func:`accompanist.dataset.tokenizer_config_to_dict` view is exact. The M2
+        trainer overrides this to carry ``part_names`` as well.
+        """
+        from accompanist.dataset import tokenizer_config_to_dict
+
+        return tokenizer_config_to_dict(config)
 
     @property
     def param_count(self) -> int:
@@ -322,3 +344,57 @@ def _as_rng_state(state) -> tuple:
     """
     version, internal, gauss = state
     return (int(version), tuple(int(i) for i in internal), gauss)
+
+
+@register("m2")
+class M2Trainer(M1Trainer):
+    """Trains the shared multi-part band model on the M2 token-id stream.
+
+    The M2 model is the same causal transformer as M1 trained the same way, over
+    the multi-part band layout that :func:`accompanist.duet.write_band_dataset`
+    emits (:data:`accompanist.dataset.DATASET_FORMAT`). That dataset's tokenizer
+    config carries the ``PART`` tokens, the populated ``CHORD``/``CHORUS`` ranges
+    and the ``part_names``, so it sizes the model's vocabulary exactly as the M1
+    trainer does -- no grid or vocabulary is redefined here. M2 differs from M1
+    in two ways only, which is why it subclasses rather than copies:
+
+    - **Rotary positions and a longer window.** The design (DEL5) uses
+      ``position = "rotary"`` with ``seq_len = 1024`` so the window is bounded by
+      context and memory, not by a learned absolute-position table (the DEL4
+      failure mode). These are applied as defaults here and set explicitly in
+      ``configs/m2.toml``; under rotary ``max_seq_len`` is only a cache/validation
+      bound, so ``seq_len`` may equal it (the learned-position ``seq_len + 1 <=
+      max_seq_len`` guard in :class:`M1Trainer` applies to ``"learned"`` only).
+    - **The saved tokenizer config keeps ``part_names``.** The M1 checkpoint view
+      drops them (an M1 field it never sets); without them the eval checkpoint
+      loader would rebuild a vocabulary missing the ``PART`` tokens and every id
+      would be out of range. :meth:`_build_tokenizer_meta` adds them back.
+
+    All other knobs, checkpointing, resume and the :data:`TRAINED_FORMAT`
+    artifact are inherited unchanged, so a saved M2 checkpoint loads through
+    :func:`accompanist.eval.load_checkpoint` the same way an M1 one does.
+    """
+
+    _M2_DEFAULTS = {
+        "position": "rotary",
+        "seq_len": 1024,
+        "max_seq_len": 1024,
+        "batch_size": 16,
+    }
+
+    def __init__(self, config: TrainConfig) -> None:
+        extra = dict(config.extra)
+        for key, value in self._M2_DEFAULTS.items():
+            extra.setdefault(key, value)
+        super().__init__(replace(config, extra=extra))
+        if not self._tokenizer_config.part_names:
+            raise ValueError(
+                "m2 trainer requires a multi-part band dataset whose tokenizer "
+                "config declares part_names (as write_band_dataset emits); got a "
+                "single-stream dataset with none"
+            )
+
+    def _build_tokenizer_meta(self, config) -> dict:
+        meta = super()._build_tokenizer_meta(config)
+        meta["part_names"] = list(config.part_names)
+        return meta

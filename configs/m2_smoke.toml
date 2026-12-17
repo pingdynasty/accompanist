@@ -1,0 +1,30 @@
+# M2 smoke-run config: a short run that proves the "m2" trainer starts,
+# checkpoints, resumes and that the saved checkpoint loads through the eval
+# loader, before any long staged run (PH4, DEL5). It drives the "m2" trainer on
+# the committed tiny band fixture, so it is reproducible from the repo and
+# gate-safe (no MMA, no network, no $DATA_DIR).
+#
+# The dataset path is relative to the package root, where `make train` runs, and
+# points at the train split of the fixture built offline from
+# accompanist.duet.write_band_dataset. A handful of steps finishes in seconds and
+# well under --max-minutes, leaving a resumable checkpoint.
+model = "m2"
+steps = 30
+seed = 0
+
+# Trainer extras (see accompanist.training.trainer.M2Trainer / M1Trainer).
+dataset = "tests/fixtures/m2_trainer/train"
+device = "mps"
+position = "rotary"
+d_model = 64
+n_layers = 2
+n_heads = 4
+d_ff = 128
+max_seq_len = 256
+seq_len = 128
+batch_size = 8
+lr = 3e-3
+weight_decay = 0.01
+grad_clip = 1.0
+eval_key_tonic = 0
+eval_key_mode = "major"

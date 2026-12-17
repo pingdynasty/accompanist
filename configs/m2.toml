@@ -1,0 +1,43 @@
+# M2 training config: the full staged MPS run for the shared multi-part band
+# model (DEL5). The "m2" trainer trains the same causal transformer as M1 as a
+# next-token LM over the band token-id stream that write_band_dataset emits,
+# with rotary positions so the window is bounded by context and memory, not by a
+# learned absolute-position table (the DEL4 failure mode).
+#
+# Build the staged band dataset first (CPU-only, offline for stages a/b):
+#   python scripts/build_m2_dataset.py --out "$RUNS_DIR/m2_band"
+#
+# The staged schedule (design Decision 3) is pretrain -> coupled -> real
+# fine-tune. It is driven ACROSS CYCLES by resuming this run against successive
+# stage splits rather than by one config: point `dataset` at the stage's build
+# output (stage (a) MMA-empty-performer pretrain here), run to the cycle cap,
+# then in a later cycle repoint `dataset` at the stage (b) coupled split and the
+# stage (c) real-source split and continue with --resume from the latest
+# checkpoint. Capacity stays at the M1 size to start; raise d_model/n_layers only
+# if the pretrain visibly underfits (design Decision 1).
+model = "m2"
+steps = 2000000
+seed = 0
+
+# Trainer extras (see accompanist.training.trainer.M2Trainer / M1Trainer).
+# Stage (a) output; repoint at $RUNS_DIR/m2_band/<stage> across cycles.
+dataset = "$RUNS_DIR/m2_band/train"
+device = "mps"
+position = "rotary"
+d_model = 256
+n_layers = 4
+n_heads = 4
+d_ff = 1024
+# Under rotary, max_seq_len is only a cache/validation bound, not a trained
+# table, so it may equal seq_len. seq_len is larger than M1's 256 (design: 1024);
+# the chord/chorus tokens carry the form, so the window need only hold local
+# context. Start batch_size at 16 and lower it first if a run hits the memory cap
+# (never raise the MPS watermark).
+max_seq_len = 1024
+seq_len = 1024
+batch_size = 16
+lr = 3e-4
+weight_decay = 0.01
+grad_clip = 1.0
+eval_key_tonic = 0
+eval_key_mode = "major"
