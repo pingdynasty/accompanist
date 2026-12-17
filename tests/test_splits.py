@@ -13,6 +13,7 @@ from accompanist.splits import (
     assign_split,
     normalize_tune_title,
     record_group,
+    resolve_holdout,
     split_records,
     summarize,
     tune_assignment,
@@ -274,3 +275,162 @@ def test_summarize_tunes_by_split_matches_assignment():
     for source, counts in expected.items():
         for split, n in counts.items():
             assert summary["sources"][source]["tunes_by_split"][split] == n
+
+
+# --- Forced holdout (the FiloBass-verified bass benchmark) -------------------
+
+
+def _tune_records(titles, source="filobass"):
+    """One record per tune, each in its own cross-source `tune:` group."""
+    return [
+        SplitRecord(
+            source=source,
+            record_id=f"{source}/{normalize_tune_title(t)}",
+            tune_id=normalize_tune_title(t),
+            split_group=f"tune:{normalize_tune_title(t)}",
+            extra={"title": t},
+        )
+        for t in titles
+    ]
+
+
+def test_assign_split_holdout_forces_test():
+    # A group in the holdout lands in test even when its hash would place it
+    # in train or validation.
+    group = "tune:autumn leaves"
+    without = assign_split("filobass", "autumn leaves", split_group=group)
+    with_holdout = assign_split(
+        "filobass", "autumn leaves", split_group=group, holdout=frozenset({group})
+    )
+    assert with_holdout == "test"
+    # The chosen tune is one that is not already in test, so the holdout is
+    # what moved it (guards against a vacuous assertion).
+    assert without != "test"
+
+
+def test_held_out_tunes_all_land_in_test():
+    titles = [f"Verified Tune {i}" for i in range(40)]
+    records = _tune_records(titles)
+    groups = {rec.split_group for rec in records}
+    holdout = resolve_holdout(titles, groups)
+    assert len(holdout) == len(titles)
+    by_split = split_records(records, holdout=holdout)
+    held_ids = {rec.record_id for rec in records}
+    assert {rec.record_id for rec in by_split["test"]} >= held_ids
+    assert not by_split["train"]
+    assert not by_split["validation"]
+
+
+def test_non_held_out_tunes_keep_their_hash_assignment():
+    # Regression: with a holdout applied, every tune outside it keeps exactly
+    # the split it had with no holdout at all.
+    records = _records()
+    # Hold out a handful of weimar tunes by their cross-source groups. These
+    # fabricated weimar records have no split_group, so give them one here.
+    held_titles = [f"held {i}" for i in range(5)]
+    held = _tune_records(held_titles, source="weimar")
+    combined = records + held
+    groups = {rec.split_group for rec in combined if rec.split_group}
+    holdout = resolve_holdout(held_titles, groups)
+
+    baseline = tune_assignment(combined)
+    with_holdout = tune_assignment(combined, holdout=holdout)
+
+    held_tunes = {(rec.source, rec.tune_id) for rec in held}
+    for tune, split in baseline.items():
+        if tune in held_tunes:
+            assert with_holdout[tune] == "test"
+        else:
+            # Byte-for-byte identical for every non-held-out tune.
+            assert with_holdout[tune] == split
+
+
+def test_aebersold_tune_inherits_cross_source_group_and_holdout():
+    # A FiloBass-verified tune and its Aebersold counterpart share one
+    # cross-source group, so they share a split; when the tune is held out,
+    # both land in test.
+    group = "tune:autumn leaves"
+    filobass = SplitRecord(
+        source="filobass",
+        record_id="filobass/Autumn-Leaves",
+        tune_id="Autumn-Leaves",
+        split_group=group,
+    )
+    aebersold = SplitRecord(
+        source="aebersold",
+        record_id="aebersold/vol54-14",
+        tune_id="autumn leaves",
+        split_group=group,
+    )
+    records = [filobass, aebersold]
+
+    # Without a holdout they still share a split (the cross-source mechanism).
+    shared = tune_assignment(records)
+    assert shared[("filobass", "Autumn-Leaves")] == shared[
+        ("aebersold", "autumn leaves")
+    ]
+
+    holdout = resolve_holdout(["Autumn Leaves"], {group})
+    by_split = split_records(records, holdout=holdout)
+    assert {rec.record_id for rec in by_split["test"]} == {
+        "filobass/Autumn-Leaves",
+        "aebersold/vol54-14",
+    }
+
+
+def test_no_tune_in_two_splits_with_holdout():
+    records = _records() + _tune_records(
+        [f"standard {i}" for i in range(15)], source="jht"
+    )
+    groups = {rec.split_group for rec in records if rec.split_group}
+    holdout = resolve_holdout([f"standard {i}" for i in range(7)], groups)
+    by_split = split_records(records, holdout=holdout)
+    placement: dict[tuple[str, str], str] = {}
+    for split, recs in by_split.items():
+        for rec in recs:
+            tune = (rec.source, rec.tune_id)
+            if tune in placement:
+                assert placement[tune] == split, f"{tune} straddles splits"
+            else:
+                placement[tune] = split
+
+
+def test_resolve_holdout_matches_only_tune_groups():
+    # Source-local groups (Groove by drummer) are never held out, even if a
+    # drummer id happened to look like a wanted title.
+    groups = {"tune:autumn leaves", "groove:drummer1", "weimar:autumn leaves"}
+    holdout = resolve_holdout(["Autumn Leaves"], groups)
+    assert holdout == frozenset({"tune:autumn leaves"})
+
+
+def test_resolve_holdout_tolerates_spelling_differences():
+    # The verified list and FiloBass spell these two tunes differently; the
+    # holdout must still catch the FiloBass group. "Lady Bird"/"Ladybird" and
+    # "I'll Remember April"/"I ll Remember April".
+    groups = {"tune:ladybird", "tune:i ll remember april", "tune:some other tune"}
+    holdout = resolve_holdout(["Lady Bird", "I\u2019ll Remember April"], groups)
+    assert holdout == frozenset({"tune:ladybird", "tune:i ll remember april"})
+
+
+def test_resolve_holdout_ignores_absent_and_empty_titles():
+    groups = {"tune:autumn leaves", "tune:oleo"}
+    holdout = resolve_holdout(["Autumn Leaves", "Not In Data", "", "   "], groups)
+    assert holdout == frozenset({"tune:autumn leaves"})
+
+
+def test_empty_holdout_is_the_historical_assignment():
+    records = _records()
+    assert tune_assignment(records, holdout=frozenset()) == tune_assignment(records)
+
+
+def test_summarize_counts_holdout_in_test():
+    titles = [f"Bench {i}" for i in range(12)]
+    records = _tune_records(titles)
+    groups = {rec.split_group for rec in records}
+    holdout = resolve_holdout(titles, groups)
+    summary = summarize(records, holdout=holdout)
+    filobass = summary["sources"]["filobass"]
+    assert filobass["tunes_by_split"]["test"] == 12
+    assert filobass["tunes_by_split"]["train"] == 0
+    assert filobass["tunes_by_split"]["validation"] == 0
+

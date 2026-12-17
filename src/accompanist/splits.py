@@ -21,6 +21,16 @@ independently makes the result deterministic across runs and stable as sources
 are added or removed: adding a new loader never reshuffles the tunes already
 placed. The proportions are approximate because the hash is uniform, not exact
 quotas, which keeps a tune's split independent of how many other tunes exist.
+
+A **forced holdout** overrides the hash for a named set of groups: any group in
+the ``holdout`` set is assigned to ``"test"`` regardless of its hash, so a fixed
+benchmark (the FiloBass-verified tunes used to score bass transcription) never
+leaks into train or validation. Every group outside the holdout keeps its
+historical hash assignment unchanged, so adding a holdout reshuffles nothing
+else. The holdout is a data input, not hard-coded here: callers build it with
+:func:`resolve_holdout`, which maps a list of tune titles onto the cross-source
+group keys actually present in the data (tolerating spelling differences such as
+``"Lady Bird"`` versus ``"Ladybird"``).
 """
 
 from __future__ import annotations
@@ -41,6 +51,7 @@ __all__ = [
     "assign_split",
     "normalize_tune_title",
     "record_group",
+    "resolve_holdout",
     "split_records",
     "tune_assignment",
     "summarize",
@@ -48,6 +59,10 @@ __all__ = [
 
 # The three splits, in order.
 SPLITS = ("train", "validation", "test")
+
+# Prefix of a cross-source grouping key built from a tune title (see
+# ``record_group``); the holdout resolver matches tunes only within these.
+TUNE_GROUP_PREFIX = "tune:"
 
 # Default salt for the assignment hash. Changing it reshuffles every tune.
 DEFAULT_SEED = 20251
@@ -139,6 +154,44 @@ def record_group(source: str, tune_id: str, split_group: str = "") -> str:
     return split_group or f"{source}:{tune_id}"
 
 
+def _match_key(title: str) -> str:
+    """A spelling-tolerant key for matching a tune title to a group.
+
+    Starts from :func:`normalize_tune_title` and additionally drops spaces, so
+    ``"Lady Bird"`` and ``"Ladybird"`` collapse to the same key and
+    ``"I'll Remember April"`` matches a ``"I ll Remember April"`` spelling.
+    """
+    return normalize_tune_title(title).replace(" ", "")
+
+
+def resolve_holdout(
+    titles: Iterable[str], groups: Iterable[str]
+) -> frozenset[str]:
+    """Cross-source group keys to force into ``"test"`` for the given tunes.
+
+    ``titles`` names the tunes to hold out (for example the FiloBass-verified
+    benchmark tunes); ``groups`` is the set of grouping keys present in the data
+    (``rec.split_group`` for every record that has one). The result is the
+    subset of ``groups`` whose tune matches one of ``titles`` under a
+    spelling-tolerant comparison (:func:`_match_key`).
+
+    Only cross-source tune groups (those starting with ``"tune:"``) are matched;
+    source-local groups such as Groove's by-drummer keys are never held out.
+    Matching against the groups actually present means a tune leaks into the
+    holdout only when it exists in the data, and minor title-spelling drift
+    between the holdout list and a source does not silently drop a tune.
+    """
+    wanted = {_match_key(t) for t in titles}
+    wanted.discard("")
+    out = {
+        group
+        for group in groups
+        if group.startswith(TUNE_GROUP_PREFIX)
+        and _match_key(group[len(TUNE_GROUP_PREFIX) :]) in wanted
+    }
+    return frozenset(out)
+
+
 def _fraction(group: str, seed: int) -> float:
     """A stable fraction in ``[0, 1)`` for a group, from a seeded SHA-256 hash."""
     digest = hashlib.sha256(f"{seed}:{group}".encode()).hexdigest()
@@ -152,15 +205,21 @@ def assign_split(
     split_group: str = "",
     seed: int = DEFAULT_SEED,
     proportions: SplitProportions = DEFAULT_PROPORTIONS,
+    holdout: frozenset[str] = frozenset(),
 ) -> str:
     """Return the split (``"train"``/``"validation"``/``"test"``) for a record.
 
-    Depends only on ``(seed, group)`` -- where the group is :func:`record_group`
-    of the arguments -- and the proportions, so every record of the same group
-    maps to the same split and re-running is stable. With no ``split_group`` the
-    group is ``"<source>:<tune_id>"``, the historical behaviour.
+    A record whose group (:func:`record_group` of the arguments) is in
+    ``holdout`` always goes to ``"test"``. Otherwise the split depends only on
+    ``(seed, group)`` and the proportions, so every record of the same group
+    maps to the same split and re-running is stable. With an empty ``holdout``
+    and no ``split_group`` the group is ``"<source>:<tune_id>"``, the historical
+    behaviour, byte-for-byte.
     """
-    frac = _fraction(record_group(source, tune_id, split_group), seed)
+    group = record_group(source, tune_id, split_group)
+    if group in holdout:
+        return "test"
+    frac = _fraction(group, seed)
     train_hi, val_hi = proportions.cumulative()
     if frac < train_hi:
         return "train"
@@ -174,11 +233,13 @@ def tune_assignment(
     *,
     seed: int = DEFAULT_SEED,
     proportions: SplitProportions = DEFAULT_PROPORTIONS,
+    holdout: frozenset[str] = frozenset(),
 ) -> dict[tuple[str, str], str]:
     """Map each distinct ``(source, tune_id)`` to its split.
 
     Two records that share a cross-source ``split_group`` map to the same split
-    even though they appear under different ``(source, tune_id)`` keys.
+    even though they appear under different ``(source, tune_id)`` keys. Any
+    record whose group is in ``holdout`` maps to ``"test"``.
     """
     assignment: dict[tuple[str, str], str] = {}
     for rec in records:
@@ -190,6 +251,7 @@ def tune_assignment(
                 split_group=rec.split_group,
                 seed=seed,
                 proportions=proportions,
+                holdout=holdout,
             )
     return assignment
 
@@ -199,14 +261,18 @@ def split_records(
     *,
     seed: int = DEFAULT_SEED,
     proportions: SplitProportions = DEFAULT_PROPORTIONS,
+    holdout: frozenset[str] = frozenset(),
 ) -> dict[str, list[SplitRecord]]:
     """Partition records into the three splits, grouping by tune.
 
     The returned dict always has all three split keys, each mapping to the
-    records placed there in input order.
+    records placed there in input order. Groups listed in ``holdout`` land in
+    ``"test"``.
     """
     records = list(records)
-    assignment = tune_assignment(records, seed=seed, proportions=proportions)
+    assignment = tune_assignment(
+        records, seed=seed, proportions=proportions, holdout=holdout
+    )
     out: dict[str, list[SplitRecord]] = {name: [] for name in SPLITS}
     for rec in records:
         out[assignment[(rec.source, rec.tune_id)]].append(rec)
@@ -218,16 +284,20 @@ def summarize(
     *,
     seed: int = DEFAULT_SEED,
     proportions: SplitProportions = DEFAULT_PROPORTIONS,
+    holdout: frozenset[str] = frozenset(),
 ) -> dict:
     """Counts for the data report, by source, split, form, key and licence.
 
     The result holds, per source: the record and tune totals, the per-split
     record and tune counts, the licence, and the distribution of records across
     forms and keys. A ``totals`` block carries the same per-split record and tune
-    counts summed over all sources.
+    counts summed over all sources. Groups listed in ``holdout`` are counted in
+    ``"test"``.
     """
     records = list(records)
-    assignment = tune_assignment(records, seed=seed, proportions=proportions)
+    assignment = tune_assignment(
+        records, seed=seed, proportions=proportions, holdout=holdout
+    )
 
     sources: dict[str, dict] = {}
     for rec in records:

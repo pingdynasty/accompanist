@@ -28,6 +28,11 @@ boundary. Groove stays source-local (by drummer).
 Sources that are not yet present are skipped with a note, and new loaders slot
 in by adding a :data:`SOURCES` entry; the split logic and report need no
 reshaping.
+
+A forced holdout (``--holdout``, default ``$DATA_DIR/aebersold/filobass_verified.json``
+when present) pins a named set of tunes -- the FiloBass-verified bass-transcription
+benchmark -- to the test split, so they never leak into train or validation. Only
+the tune titles are read from that file; it is never committed.
 """
 
 from __future__ import annotations
@@ -49,6 +54,7 @@ from accompanist.splits import (
     SplitProportions,
     SplitRecord,
     normalize_tune_title,
+    resolve_holdout,
     split_records,
     summarize,
     tune_assignment,
@@ -82,6 +88,30 @@ def _read_licence(license_path: Path) -> str:
         if not spdx and stripped.upper().startswith("SPDX:"):
             spdx = stripped.split(":", 1)[1].strip().split()[0]
     return spdx or _UNKNOWN
+
+
+def _load_holdout_titles(path: Path) -> list[str]:
+    """Tune titles to hold out of train/validation, read from a JSON file.
+
+    Accepts the operator's ``filobass_verified.json`` (a list of objects, each
+    with a ``tune`` title and a ``status``; only ``"verified"`` entries are
+    used) or a plain JSON list of tune-title strings. Reads only tune
+    identities, never any audio-derived per-track fields, so nothing
+    Aebersold-derived is copied out of the file. The file itself stays under
+    ``$DATA_DIR`` (or wherever the operator keeps it) and is never committed.
+    """
+    data = json.loads(path.read_text(encoding="utf-8"))
+    titles: list[str] = []
+    for entry in data:
+        if isinstance(entry, str):
+            titles.append(entry)
+            continue
+        if entry.get("status", "verified") != "verified":
+            continue
+        tune = entry.get("tune")
+        if tune:
+            titles.append(tune)
+    return titles
 
 
 @dataclass(frozen=True)
@@ -230,10 +260,17 @@ def collect_records(data_dir: Path) -> tuple[list[SplitRecord], list[str]]:
 
 
 def _split_index(
-    records: list[SplitRecord], seed: int, proportions: SplitProportions
+    records: list[SplitRecord],
+    seed: int,
+    proportions: SplitProportions,
+    holdout: frozenset[str] = frozenset(),
 ) -> dict:
-    by_split = split_records(records, seed=seed, proportions=proportions)
-    assignment = tune_assignment(records, seed=seed, proportions=proportions)
+    by_split = split_records(
+        records, seed=seed, proportions=proportions, holdout=holdout
+    )
+    assignment = tune_assignment(
+        records, seed=seed, proportions=proportions, holdout=holdout
+    )
     tunes: dict[str, list[dict[str, str]]] = {name: [] for name in SPLITS}
     for (source, tune_id), split in sorted(assignment.items()):
         tunes[split].append({"source": source, "tune_id": tune_id})
@@ -244,6 +281,7 @@ def _split_index(
             "validation": proportions.validation,
             "test": proportions.test,
         },
+        "holdout_groups": sorted(holdout),
         "records": {
             name: [rec.record_id for rec in by_split[name]] for name in SPLITS
         },
@@ -251,7 +289,9 @@ def _split_index(
     }
 
 
-def _render_report(summary: dict, notes: list[str], seed: int) -> str:
+def _render_report(
+    summary: dict, notes: list[str], seed: int, holdout: frozenset[str] = frozenset()
+) -> str:
     totals = summary["totals"]
     lines: list[str] = []
     lines.append("# DEL1 data report: splits by tune")
@@ -265,6 +305,17 @@ def _render_report(summary: dict, notes: list[str], seed: int) -> str:
         "by several sources stays in one split, and adding a source never "
         "reshuffles the tunes already placed."
     )
+    lines.append("")
+    if holdout:
+        lines.append(
+            f"A forced holdout pins {len(holdout)} tune group(s) to the test "
+            "split regardless of their hash, so a fixed benchmark never leaks "
+            "into train or validation. Held-out groups: "
+            + ", ".join(f"`{g}`" for g in sorted(holdout))
+            + "."
+        )
+    else:
+        lines.append("No forced holdout was applied (empty holdout set).")
     lines.append("")
 
     lines.append("## Totals")
@@ -354,6 +405,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--train", type=float, default=0.8)
     parser.add_argument("--validation", type=float, default=0.1)
     parser.add_argument("--test", type=float, default=0.1)
+    parser.add_argument(
+        "--holdout",
+        type=Path,
+        default=None,
+        help=(
+            "JSON file naming tunes to force into the test split (the "
+            "FiloBass-verified bass benchmark). Default: "
+            "$DATA_DIR/aebersold/filobass_verified.json if present. Only tune "
+            "titles are read; the file is never committed."
+        ),
+    )
     args = parser.parse_args(argv)
 
     if not args.data_dir or not args.data_dir.is_dir():
@@ -367,15 +429,36 @@ def main(argv: list[str] | None = None) -> int:
     if not records:
         parser.error("no records loaded from any source; nothing to split")
 
-    index = _split_index(records, args.seed, proportions)
+    holdout_path = args.holdout
+    if holdout_path is None:
+        default_holdout = args.data_dir / "aebersold" / "filobass_verified.json"
+        if default_holdout.is_file():
+            holdout_path = default_holdout
+    holdout: frozenset[str] = frozenset()
+    if holdout_path is not None:
+        if not holdout_path.is_file():
+            parser.error(f"holdout file not found: {holdout_path}")
+        titles = _load_holdout_titles(holdout_path)
+        groups = {rec.split_group for rec in records if rec.split_group}
+        holdout = resolve_holdout(titles, groups)
+        notes.append(
+            f"holdout: {len(holdout)} tune group(s) forced to test from "
+            f"{len(titles)} verified tune title(s) ({holdout_path})"
+        )
+    else:
+        notes.append("holdout: none (no verified-tunes file given or found)")
+
+    index = _split_index(records, args.seed, proportions, holdout)
     index_path = out_dir / "split-index.json"
     index_path.write_text(json.dumps(index, indent=2) + "\n", encoding="utf-8")
 
-    summary = summarize(records, seed=args.seed, proportions=proportions)
+    summary = summarize(
+        records, seed=args.seed, proportions=proportions, holdout=holdout
+    )
     summary_path = out_dir / "split-summary.json"
     summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 
-    report = _render_report(summary, notes, args.seed)
+    report = _render_report(summary, notes, args.seed, holdout)
     report_path = args.report or (out_dir / "del1-data-report.md")
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(report, encoding="utf-8")
