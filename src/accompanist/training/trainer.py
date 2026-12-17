@@ -168,9 +168,11 @@ class M1Trainer:
 
     The checkpoint :meth:`save` writes is a single torch archive in
     :data:`TRAINED_FORMAT`, holding the model dimensions, the dataset's tokenizer
-    config, the eval key, the model weights, the optimizer state and the RNG state.
-    The same file is both the runner's resumable checkpoint and the artifact
-    ``accompanist.eval.load_checkpoint`` reads.
+    config, the eval key, the training window length (``train_seq_len``, so an
+    evaluator can score the model over the same window of learned absolute
+    positions it trained on), the model weights, the optimizer state and the RNG
+    state. The same file is both the runner's resumable checkpoint and the
+    artifact ``accompanist.eval.load_checkpoint`` reads.
     """
 
     def __init__(self, config: TrainConfig) -> None:
@@ -285,6 +287,7 @@ class M1Trainer:
             "step": self.step_index,
             "total_steps": self.total_steps,
             "seed": self._seed,
+            "train_seq_len": self._seq_len,
             "loss": self._loss,
             "state_dict": self._model.state_dict(),
             "optimizer": self._optimizer.state_dict(),

@@ -1,10 +1,10 @@
 """Offline, deterministic tests for the DEL4 M1 NLL evaluation harness.
 
 A tiny M1 model is trained on CPU on the committed duet fixture just enough to
-produce a valid trained-format checkpoint, then the harness scores it. The model
-context (``max_seq_len``) is smaller than the fixture sequences, so the
-long-sequence windowing path is exercised. No ``$RUNS_DIR``, MMA, subprocess or
-network; CPU only.
+produce a valid trained-format checkpoint, then the harness scores it. The
+scoring window (``context_window``, the training ``seq_len``) is smaller than the
+fixture sequences, so the long-sequence windowing path is exercised. No
+``$RUNS_DIR``, MMA, subprocess or network; CPU only.
 """
 
 from __future__ import annotations
@@ -127,7 +127,7 @@ def test_token_nll_equals_direct_log_softmax_recomputation(scorer, splits):
     ids = splits["test"][0]
     pos = _accompaniment_position(scorer, ids, below=MAX_SEQ_LEN)
 
-    begin = max(0, pos - scorer.max_seq_len)
+    begin = max(0, pos - scorer.context_window)
     window = torch.tensor([[int(t) for t in ids[begin:pos]]], dtype=torch.long)
     with torch.no_grad():
         logits = scorer.net(window)[0, -1, :]
@@ -156,7 +156,7 @@ def test_batched_token_nlls_match_the_per_position_reference(scorer, splits):
     for split in ("validation", "test"):
         for ids in splits[split]:
             indices = scorer.accompaniment_indices(ids)
-            assert any(pos > scorer.max_seq_len for pos in indices)
+            assert any(pos > scorer.context_window for pos in indices)
             batched = scorer.token_nlls(ids)
             reference = [scorer.token_nll_at(ids, pos) for pos in indices]
             assert len(batched) == len(reference)
@@ -185,3 +185,18 @@ def test_tokenizer_config_round_trips_into_the_scorer(scorer):
     assert scorer.config is not None
     expected = Tokenizer(TokenizerConfig()).vocab
     assert len(scorer.vocab) == len(expected)
+
+
+def test_context_window_defaults_to_recorded_training_seq_len(scorer):
+    # The fixture trains seq_len 48 inside max_seq_len 64; the scorer must score
+    # over the training window, not the model's full context, so the predicted
+    # token never lands on an absolute position the model never trained on.
+    assert scorer.max_seq_len == MAX_SEQ_LEN
+    assert scorer.context_window == 48
+
+
+def test_explicit_context_window_override_is_respected_and_bounded(checkpoint):
+    scorer = M1NLLScorer.from_checkpoint(checkpoint, context_window=32)
+    assert scorer.context_window == 32
+    with pytest.raises(ValueError):
+        M1NLLScorer.from_checkpoint(checkpoint, context_window=MAX_SEQ_LEN + 1)

@@ -145,6 +145,13 @@ class TrainedAccompanist:
     a ``seed`` to sample at ``temperature``. The span follows the performer's
     length in whole bars (like the stub), bounded by ``max_bars`` so evaluation
     stays fast.
+
+    ``context_window`` is how many trailing tokens the model is shown when
+    choosing the next token. The model uses learned absolute positions and was
+    trained on windows of ``seq_len`` tokens re-based to position 0, so it only
+    learned positions ``0 .. seq_len``; feeding it a longer prefix pushes later
+    tokens onto untrained positions and the choices become noise. It therefore
+    defaults to the training ``seq_len`` and never exceeds ``max_seq_len``.
     """
 
     def __init__(
@@ -153,6 +160,7 @@ class TrainedAccompanist:
         config: TokenizerConfig,
         *,
         max_seq_len: int,
+        context_window: int | None = None,
         greedy: bool = True,
         temperature: float = 1.0,
         seed: int = 0,
@@ -162,6 +170,8 @@ class TrainedAccompanist:
         self.net = net
         self.config = config
         self.max_seq_len = max_seq_len
+        window = max_seq_len if context_window is None else int(context_window)
+        self.context_window = max(1, min(window, max_seq_len))
         self.greedy = greedy
         self.temperature = temperature
         self.seed = seed
@@ -295,7 +305,7 @@ class TrainedAccompanist:
     def _pick(self, prefix: list[int], allowed: list[int]) -> int:
         import torch
 
-        window = prefix[-self.max_seq_len :]
+        window = prefix[-self.context_window :]
         ids = torch.tensor([window], dtype=torch.long)
         logits = self.net(ids)[0, -1, :]
         allowed_tensor = torch.tensor(allowed, dtype=torch.long)
@@ -351,13 +361,17 @@ def _config_from_meta(meta: dict) -> TokenizerConfig:
     return TokenizerConfig(**fields)
 
 
-def load_checkpoint(path: str | Path) -> Checkpoint:
+def load_checkpoint(path: str | Path, *, context_window: int | None = None) -> Checkpoint:
     """Load a checkpoint, dispatching on its format.
 
     A directory holds a JSON ``meta.json`` (the declarative stub). A single file
     is a trained-model torch archive (:data:`MODEL_FORMAT`) written by the
     training runner; the runner's ``checkpoints/step_<n>.ckpt`` files are exactly
     this, so ``make eval`` can point at one directly.
+
+    ``context_window`` overrides how many trailing tokens a trained model is shown
+    when decoding (see :class:`TrainedAccompanist`); it is needed for checkpoints
+    that predate the ``train_seq_len`` record. It is ignored for the stub.
     """
     path = Path(path)
     if path.is_dir():
@@ -370,7 +384,7 @@ def load_checkpoint(path: str | Path) -> Checkpoint:
     try:
         meta = json.loads(path.read_text())
     except (UnicodeDecodeError, ValueError):
-        return _load_trained_checkpoint(path)
+        return _load_trained_checkpoint(path, context_window=context_window)
     return _load_json_checkpoint(meta, path.parent, meta_path=path)
 
 
@@ -400,7 +414,9 @@ def _load_json_checkpoint(
     )
 
 
-def _load_trained_checkpoint(path: Path) -> Checkpoint:
+def _load_trained_checkpoint(
+    path: Path, *, context_window: int | None = None
+) -> Checkpoint:
     """Load a trained-model torch checkpoint written by the M1 trainer."""
     import torch
 
@@ -420,7 +436,15 @@ def _load_trained_checkpoint(path: Path) -> Checkpoint:
     net.load_state_dict(data["state_dict"])
     net.eval()
     key = Key(**data["key"]) if data.get("key") else None
-    model = TrainedAccompanist(net, config, max_seq_len=model_config.max_seq_len)
+    if context_window is None:
+        recorded = data.get("train_seq_len")
+        context_window = int(recorded) if recorded else None
+    model = TrainedAccompanist(
+        net,
+        config,
+        max_seq_len=model_config.max_seq_len,
+        context_window=context_window,
+    )
     meta = {k: v for k, v in data.items() if k not in ("state_dict", "optimizer")}
     meta.pop("torch_rng", None)
     meta.pop("python_rng", None)

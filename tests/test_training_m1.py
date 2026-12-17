@@ -99,3 +99,6 @@ def test_saved_checkpoint_declares_trained_format(tmp_path):
     data = torch.load(str(ckpt), map_location="cpu", weights_only=False)
     assert data["format"] == "accompanist-model-v1"
     assert "tokenizer" in data and "state_dict" in data
+    # The training window is recorded so an evaluator scores the model over the
+    # same window of learned absolute positions it trained on (seq_len 48 here).
+    assert data["train_seq_len"] == 48
