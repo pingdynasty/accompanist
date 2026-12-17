@@ -1,0 +1,30 @@
+# M1 duet training config on the performer-coupled (reactive) duet-pair dataset
+# (DEL4 responsiveness). Identical architecture to configs/m1_duet.toml (~3.3M
+# parameters, inside the 2-10M target); the only change is `dataset`, which points
+# at the reactive split whose synthetic bass reacts to the performer's local note
+# density (see scripts/build_duet_pairs.py and src/accompanist/duet_coupling.py).
+# Fine-tune the documented step_078284 checkpoint on this data with --resume to
+# teach the committed bass to react; re-measure DEL6 responsiveness and re-confirm
+# DEL4 criteria 1 (NLL) and 2 (in-key) do not regress.
+#
+# Build the dataset first:
+#   python scripts/build_duet_pairs.py --out "$RUNS_DIR/m1_duet_pairs_reactive"
+model = "m1"
+steps = 2000000
+seed = 0
+
+# Trainer extras (see accompanist.training.trainer.M1Trainer).
+dataset = "$RUNS_DIR/m1_duet_pairs_reactive/train"
+device = "mps"
+d_model = 256
+n_layers = 4
+n_heads = 4
+d_ff = 1024
+max_seq_len = 512
+seq_len = 256
+batch_size = 32
+lr = 3e-4
+weight_decay = 0.01
+grad_clip = 1.0
+eval_key_tonic = 0
+eval_key_mode = "major"

@@ -46,6 +46,11 @@ from accompanist.duet import (  # noqa: E402
     transposed_pairs,
     write_duet_dataset,
 )
+from accompanist.duet_coupling import (  # noqa: E402
+    CouplingParams,
+    couple_bass_to_performer,
+    coupling_stats,
+)
 from accompanist.filobass import find_filobass_root, load_filobass  # noqa: E402
 from accompanist.mma_render import extract_part, render_chart  # noqa: E402
 from accompanist.tokenizer import Note, Tokenizer, TokenizerConfig, TokenType  # noqa: E402
@@ -89,6 +94,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--mma-bin", default="mma")
     parser.add_argument("--no-weimar", action="store_true", help="skip synthetic pairs")
     parser.add_argument("--no-filobass", action="store_true", help="skip real pairs")
+    parser.add_argument(
+        "--no-couple",
+        action="store_true",
+        help="do not couple the synthetic bass to the performer (build the "
+        "performer-independent walking bass instead)",
+    )
     return parser.parse_args(argv)
 
 
@@ -207,6 +218,14 @@ def build_synthetic(
     solos_skipped = 0
     mapped_beats = 0
     chord_beats = 0
+    couple = not args.no_couple
+    coupling_params = CouplingParams()
+    coupled_solos = 0
+    agg = {
+        "beats_by_region": {"busy": 0, "sparse": 0, "medium": 0},
+        "original_onsets_by_region": {"busy": 0, "sparse": 0, "medium": 0},
+        "coupled_onsets_by_region": {"busy": 0, "sparse": 0, "medium": 0},
+    }
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         for i, solo in enumerate(load_solos(db)):
@@ -237,6 +256,14 @@ def build_synthetic(
                 print(f"  skip melid {solo.melid}: {exc}", file=sys.stderr)
                 solos_skipped += 1
                 continue
+            if couple:
+                coupled = couple_bass_to_performer(melody, bass, coupling_params)
+                stats = coupling_stats(melody, bass, coupled, coupling_params)
+                for key in agg:
+                    for region, count in stats[key].items():
+                        agg[key][region] += count
+                coupled_solos += 1
+                bass = coupled
             tune_id = solo.title.strip() or f"melid-{solo.melid}"
             kept_here = 0
             for pair in transposed_pairs(
@@ -263,6 +290,28 @@ def build_synthetic(
         "chord_beats": chord_beats,
         "mapped_chord_beats": mapped_beats,
         "coverage": (mapped_beats / chord_beats) if chord_beats else 0.0,
+    }
+    beats_total = sum(agg["beats_by_region"].values())
+
+    def _per_beat(onsets: dict) -> dict:
+        beats = agg["beats_by_region"]
+        return {
+            region: (onsets[region] / beats[region]) if beats[region] else 0.0
+            for region in beats
+        }
+
+    coverage["coupling"] = {
+        "enabled": couple,
+        "params": {
+            "window_beats": coupling_params.window_beats,
+            "busy_rate": coupling_params.busy_rate,
+            "sparse_rate": coupling_params.sparse_rate,
+        },
+        "coupled_solos": coupled_solos,
+        "beats_by_region": agg["beats_by_region"],
+        "beats_total": beats_total,
+        "original_onsets_per_beat": _per_beat(agg["original_onsets_by_region"]),
+        "coupled_onsets_per_beat": _per_beat(agg["coupled_onsets_by_region"]),
     }
     return pairs, coverage
 
