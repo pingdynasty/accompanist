@@ -1,17 +1,17 @@
 """Scripted performer inputs for the evaluation suite (DEL6).
 
-These are the stimulus performances the model is asked to accompany: silence, a
-held note, a scale, an arpeggio, out-of-key playing, sparse-to-dense, a busy
-solo, laying out, and an open phrase. Each is a short list of performer
-:class:`~accompanist.tokenizer.Note` objects in beats, built relative to a key
-so the same scripts transpose. They are deliberately tiny so the smoke
-evaluation stays well under its time budget.
+These are the stimulus performances the model is asked to accompany. The engine
+and the evaluation share one definition of the set, so this module wraps the
+generators in :mod:`accompanist.engine.performers` and transposes them into the
+checkpoint's key. Each stimulus becomes a :class:`ScriptedPerformance` carrying
+the performer notes and a one-line description for the report.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
+from accompanist.engine.performers import PERFORMERS
 from accompanist.tokenizer import Note
 
 from .theory import SCALES, Key
@@ -20,6 +20,19 @@ __all__ = ["ScriptedPerformance", "scripted_performances"]
 
 # Register for the performer part: the tonic lands near middle C.
 _BASE_PITCH = 60
+
+# One-line descriptions of each stimulus, keyed by its name in PERFORMERS.
+_DESCRIPTIONS = {
+    "silence": "no notes, the performer lays out entirely",
+    "held_note": "a single tonic sustained across the span",
+    "scale": "an ascending scale, one note per beat, all in key",
+    "arpeggio": "a tonic-triad arpeggio, one note per beat",
+    "out_of_key": "only non-scale pitches, every note outside the key",
+    "sparse_to_dense": "a ramp in density, each bar busier than the last",
+    "busy_solo": "a dense grid-step run up the scale",
+    "laying_out": "an opening phrase, a silent middle, then a return",
+    "open_phrase": "a short phrase at the top, then open space",
+}
 
 
 @dataclass(frozen=True)
@@ -31,109 +44,15 @@ class ScriptedPerformance:
     notes: tuple[Note, ...]
 
 
-def _pitch(key: Key, semitones: int) -> int:
-    return _BASE_PITCH + key.tonic + semitones
-
-
-def _scale_degrees(key: Key) -> tuple[int, ...]:
-    return SCALES[key.mode]
-
-
 def scripted_performances(key: Key) -> list[ScriptedPerformance]:
-    """Build the scripted stimulus performances for ``key``."""
-    deg = _scale_degrees(key)
-    out: list[ScriptedPerformance] = []
-
-    out.append(ScriptedPerformance("silence", "one bar of rest, no notes", ()))
-
-    out.append(
+    """Build the scripted stimulus performances transposed into ``key``."""
+    root = _BASE_PITCH + key.tonic
+    intervals = SCALES[key.mode]
+    return [
         ScriptedPerformance(
-            "held_note",
-            "a single tonic held for a whole bar",
-            (Note(_pitch(key, 0), 80, 0.0, 4.0),),
+            name=name,
+            description=_DESCRIPTIONS[name],
+            notes=tuple(generator(root=root, intervals=intervals)),
         )
-    )
-
-    out.append(
-        ScriptedPerformance(
-            "scale",
-            "an ascending scale in eighth notes",
-            tuple(
-                Note(_pitch(key, d), 80, i * 0.5, i * 0.5 + 0.5)
-                for i, d in enumerate(deg + (12,))
-            ),
-        )
-    )
-
-    arp = (0, deg[2], deg[4], 12)  # 1-3-5-8 of the mode
-    out.append(
-        ScriptedPerformance(
-            "arpeggio",
-            "a tonic-triad arpeggio in quarter notes",
-            tuple(Note(_pitch(key, s), 80, i * 1.0, i * 1.0 + 1.0) for i, s in enumerate(arp)),
-        )
-    )
-
-    out.append(
-        ScriptedPerformance(
-            "out_of_key",
-            "deliberately chromatic, mostly outside the key",
-            tuple(
-                Note(_pitch(key, s), 80, i * 0.5, i * 0.5 + 0.5)
-                for i, s in enumerate((1, 6, 8, 10, 1, 6, 8, 11))
-            ),
-        )
-    )
-
-    sparse_to_dense = (
-        [Note(_pitch(key, 0), 70, 0.0, 1.0), Note(_pitch(key, deg[2]), 75, 2.0, 2.5)]
-        + [
-            Note(_pitch(key, deg[i % len(deg)]), 80, 4.0 + i * 0.25, 4.25 + i * 0.25)
-            for i in range(8)
-        ]
-    )
-    out.append(
-        ScriptedPerformance(
-            "sparse_to_dense",
-            "a few notes, then a run of sixteenths",
-            tuple(sparse_to_dense),
-        )
-    )
-
-    out.append(
-        ScriptedPerformance(
-            "busy_solo",
-            "a dense run of sixteenth notes up the scale",
-            tuple(
-                Note(
-                    _pitch(key, deg[i % len(deg)] + 12 * (i // len(deg))),
-                    85,
-                    i * 0.25,
-                    i * 0.25 + 0.25,
-                )
-                for i in range(16)
-            ),
-        )
-    )
-
-    out.append(
-        ScriptedPerformance(
-            "laying_out",
-            "mostly rest with a single late entry",
-            (Note(_pitch(key, deg[4]), 70, 3.0, 3.5),),
-        )
-    )
-
-    out.append(
-        ScriptedPerformance(
-            "open_phrase",
-            "a short rising phrase followed by space",
-            (
-                Note(_pitch(key, 0), 80, 0.0, 0.5),
-                Note(_pitch(key, deg[1]), 80, 0.5, 1.0),
-                Note(_pitch(key, deg[2]), 80, 1.0, 2.0),
-            ),
-        )
-    )
-
-    return out
+        for name, generator in PERFORMERS.items()
+    ]
