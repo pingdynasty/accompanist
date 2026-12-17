@@ -121,13 +121,25 @@ def _tonic_chord_label(key: Key) -> str:
 class TrainedAccompanist:
     """Decodes an accompaniment part from the trained causal model.
 
-    The model is a next-token language model over the tokenizer stream. This
-    adapter builds that stream for a span of bars in grid order and asks the model
-    only for the *content* decisions (whether each voice slot is a rest, a hold or
-    a note, and a note's pitch, velocity bin and microtiming), restricting the
-    model's logits to the ids that are valid for each slot. The positional
-    scaffold (``BAR``, ``POSITION``, ``VOICE``) is filled in deterministically, so
-    the generated stream is always well formed and decodes to grid-valid notes.
+    The model is a next-token language model over the tokenizer stream. The M1
+    model was trained on duet pairs that interleave the performer and the
+    accompaniment on the shared grid: the performer takes the lower voice index
+    (:data:`~accompanist.duet.PERFORMER_VOICE`) and so is emitted first within
+    every tick, the accompaniment follows on
+    :data:`~accompanist.duet.ACCOMPANIMENT_VOICE`, and the causal model predicts
+    the accompaniment from the performer context. This adapter reproduces that
+    stream exactly. At each tick it emits the real performer's event on the
+    performer voice, asks the model for the accompaniment event on the
+    accompaniment voice (restricting its logits to the ids valid for the slot),
+    and rests every other voice, matching how the duet pairs were tokenised. The
+    decoded accompaniment therefore depends on the performer content.
+
+    The adapter asks the model only for the accompaniment's *content* decisions
+    (whether its slot is a rest, a hold or a note, and a note's pitch, velocity
+    bin and microtiming); the positional scaffold (``BAR``, ``POSITION``,
+    ``VOICE``) and the performer and resting voices are filled in
+    deterministically, so the generated stream is always well formed and decodes
+    to grid-valid notes. :meth:`accompany` returns only the accompaniment part.
 
     Decoding is greedy (and so deterministic) by default; set ``greedy=False`` with
     a ``seed`` to sample at ``temperature``. The span follows the performer's
@@ -171,21 +183,22 @@ class TrainedAccompanist:
     def accompany(self, performer: list[Note], config: TokenizerConfig) -> list[Note]:
         import torch
 
+        from accompanist.duet import ACCOMPANIMENT_VOICE, PERFORMER_VOICE
+
         num_bars = self._num_bars(performer, config)
         spbar = config.steps_per_bar
         num_voices = config.num_voices
-
-        def tid(ttype: TokenType, value=None) -> int:
-            return self._vocab.id_of(Token(ttype, value))
+        performer_events = self._performer_events(performer, config)
+        rest_block = (Token(TokenType.REST),)
 
         tokens: list[Token] = [Token(TokenType.BOS)]
-        prefix: list[int] = [tid(TokenType.BOS)]
+        prefix: list[int] = [self._vocab.id_of(Token(TokenType.BOS))]
 
         def emit(tok: Token) -> None:
             tokens.append(tok)
             prefix.append(self._vocab.id_of(tok))
 
-        def choose(ttype: TokenType) -> Token:
+        def choose(ttype) -> Token:
             allowed = self._type_ids[ttype]
             chosen_id = self._pick(prefix, allowed)
             tok = self._vocab.token_of(chosen_id)
@@ -200,19 +213,84 @@ class TrainedAccompanist:
 
         self.net.eval()
         with torch.no_grad():
-            for _ in range(num_bars):
+            for bar in range(num_bars):
                 emit(Token(TokenType.BAR))
                 for position in range(spbar):
                     emit(Token(TokenType.POSITION, position))
+                    step = bar * spbar + position
                     for voice in range(num_voices):
                         emit(Token(TokenType.VOICE, voice))
-                        event = choose(_EVENT_KEY)
-                        if event.type is TokenType.NOTE:
-                            choose(TokenType.PITCH)
-                            choose(TokenType.VELOCITY)
-                            choose(TokenType.MICRO)
+                        if voice == PERFORMER_VOICE:
+                            for tok in performer_events.get(step, rest_block):
+                                emit(tok)
+                        elif voice == ACCOMPANIMENT_VOICE:
+                            event = choose(_EVENT_KEY)
+                            if event.type is TokenType.NOTE:
+                                choose(TokenType.PITCH)
+                                choose(TokenType.VELOCITY)
+                                choose(TokenType.MICRO)
+                        else:
+                            emit(Token(TokenType.REST))
 
-        return Tokenizer(config).decode(tokens)
+        decoded = Tokenizer(config).decode(tokens)
+        return [
+            Note(n.pitch, n.velocity, n.start, n.end)
+            for n in decoded
+            if n.voice == ACCOMPANIMENT_VOICE
+        ]
+
+    def _performer_events(
+        self, performer: list[Note], config: TokenizerConfig
+    ) -> dict[int, tuple[Token, ...]]:
+        """Map each grid step to the performer's event tokens on the performer voice.
+
+        The performer is reduced to a single monophonic line and placed on the
+        performer voice exactly as :func:`accompanist.duet.pair_ids` does for
+        training, then tokenised; the per-tick event block for the performer voice
+        is extracted so :meth:`accompany` can interleave it into the stream the
+        model reads. Steps with no entry are a rest.
+        """
+        from accompanist.duet import PERFORMER_VOICE, monophonic
+
+        placed = [
+            Note(n.pitch, n.velocity, n.start, n.end, PERFORMER_VOICE)
+            for n in monophonic(performer)
+        ]
+        if not placed:
+            return {}
+        stream = Tokenizer(config).encode(placed)
+        spbar = config.steps_per_bar
+        events: dict[int, tuple[Token, ...]] = {}
+        bar_index = -1
+        position = 0
+        i = 0
+        n = len(stream)
+        while i < n:
+            tok = stream[i]
+            t = tok.type
+            if t is TokenType.BAR:
+                bar_index += 1
+                i += 1
+            elif t is TokenType.POSITION:
+                position = tok.value
+                i += 1
+            elif t is TokenType.VOICE:
+                j = i + 1
+                if j < n and stream[j].type is TokenType.NOTE:
+                    block = tuple(stream[j : j + 4])
+                    j += 4
+                elif j < n and stream[j].type in (TokenType.REST, TokenType.HOLD):
+                    block = (stream[j],)
+                    j += 1
+                else:
+                    block = ()
+                if tok.value == PERFORMER_VOICE:
+                    step = max(bar_index, 0) * spbar + position
+                    events[step] = block
+                i = j
+            else:
+                i += 1
+        return events
 
     def _pick(self, prefix: list[int], allowed: list[int]) -> int:
         import torch
