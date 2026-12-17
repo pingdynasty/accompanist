@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import resource
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -109,6 +110,52 @@ def _now_iso() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+_MEMORY_FIELDS = ("mps_current_bytes", "mps_driver_bytes", "max_rss_bytes")
+
+
+def _capture_memory() -> dict:
+    """Memory use at this moment: MPS allocation and the process max RSS, in bytes.
+
+    Degrades to nulls when torch or MPS is unavailable, so the CPU-only gate path
+    records the same shape without a GPU. torch is imported lazily here, never at
+    module top, so the module loads without it.
+    """
+    sample = {field: None for field in _MEMORY_FIELDS}
+    try:
+        # ru_maxrss is bytes on macOS (kilobytes on Linux); the training host is
+        # macOS, where this is the resident-set peak in bytes.
+        sample["max_rss_bytes"] = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+    except Exception:  # noqa: BLE001 - memory stats are best-effort
+        pass
+    try:
+        import torch
+
+        mps = getattr(torch, "mps", None)
+        if mps is not None:
+            if hasattr(mps, "current_allocated_memory"):
+                sample["mps_current_bytes"] = int(mps.current_allocated_memory())
+            if hasattr(mps, "driver_allocated_memory"):
+                sample["mps_driver_bytes"] = int(mps.driver_allocated_memory())
+    except Exception:  # noqa: BLE001 - torch or MPS absent, or MPS not initialised
+        pass
+    return sample
+
+
+def _record_memory(status: dict) -> None:
+    """Write the current memory sample into ``status`` and update the running peak."""
+    sample = _capture_memory()
+    status["memory"] = sample
+    peak = dict(status.get("memory_peak") or {})
+    for field in _MEMORY_FIELDS:
+        value = sample[field]
+        if value is None:
+            peak.setdefault(field, None)
+            continue
+        prev = peak.get(field)
+        peak[field] = value if prev is None else max(prev, value)
+    status["memory_peak"] = peak
+
+
 def _write_metrics(paths: RunPaths, metrics: list[dict]) -> None:
     final = metrics[-1]["loss"] if metrics else None
     payload = {"steps": len(metrics), "final_loss": final, "history": metrics}
@@ -177,6 +224,8 @@ def run_training(
         "latest_checkpoint": None,
         "pid": pid if pid is not None else os.getpid(),
         "started_at": _now_iso(),
+        "memory": None,
+        "memory_peak": None,
     }
     _write_status(paths, status)
 
@@ -187,6 +236,7 @@ def run_training(
 
     def finish(reason: str, *, complete: bool) -> str:
         ckpt = _checkpoint(paths, trainer, metrics)
+        _record_memory(status)
         status.update(
             status="finished",
             step=trainer.step_index,
@@ -206,6 +256,7 @@ def run_training(
             metrics.append({"step": trainer.step_index, "loss": loss})
             if monotonic() - last_checkpoint_at >= checkpoint_interval:
                 _checkpoint(paths, trainer, metrics)
+                _record_memory(status)
                 status.update(
                     step=trainer.step_index,
                     latest_checkpoint=f"checkpoints/step_{trainer.step_index:06d}.ckpt",
