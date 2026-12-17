@@ -1,0 +1,41 @@
+{
+  "format": "accompanist-idseq-v1",
+  "splits": {
+    "train": {
+      "pairs": 19,
+      "synthetic_pairs": 19,
+      "real_pairs": 0,
+      "tunes": 19,
+      "tokens": 3439,
+      "by_source": {
+        "weimar": 19
+      }
+    },
+    "validation": {
+      "pairs": 2,
+      "synthetic_pairs": 2,
+      "real_pairs": 0,
+      "tunes": 2,
+      "tokens": 362,
+      "by_source": {
+        "weimar": 2
+      }
+    },
+    "test": {
+      "pairs": 3,
+      "synthetic_pairs": 3,
+      "real_pairs": 0,
+      "tunes": 3,
+      "tokens": 543,
+      "by_source": {
+        "weimar": 3
+      }
+    }
+  },
+  "totals": {
+    "pairs": 24,
+    "synthetic_pairs": 24,
+    "real_pairs": 0,
+    "tokens": 4344
+  }
+}
