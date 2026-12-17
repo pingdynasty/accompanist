@@ -16,10 +16,18 @@ Each source names its split-by-tune unit:
   *drummer*: a drummer never appears in two splits. Keys do not apply to drums
   (reported as ``n/a``); the style label stands in for form.
 * **FiloBass** -- grouped by *track* (one bassline per jazz standard).
+* **Jazz Harmony Treebank** and the **MMA Songs archive** -- chord charts of
+  jazz standards, grouped by tune title.
 
-Sources that are not yet present are skipped with a note, and new loaders
-(JazzSAMBA, Jazz Harmony Treebank) slot in by adding a :data:`SOURCES` entry; the
-split logic and report need no reshaping.
+The chart/performance sources that name a real tune (Weimar, FiloBass, the Jazz
+Harmony Treebank, the MMA Songs archive) share one cross-source grouping key per
+tune (``normalize_tune_title``), so a standard that appears in several of them
+lands in a single split and does not leak across the train/validation/test
+boundary. Groove stays source-local (by drummer).
+
+Sources that are not yet present are skipped with a note, and new loaders slot
+in by adding a :data:`SOURCES` entry; the split logic and report need no
+reshaping.
 """
 
 from __future__ import annotations
@@ -33,11 +41,14 @@ from pathlib import Path
 
 from accompanist.filobass import find_filobass_root, load_filobass
 from accompanist.groove import find_info_csv, load_groove
+from accompanist.jht import find_jht_root, load_jht
+from accompanist.mma_songs import find_mma_songs_root, load_mma_songs
 from accompanist.splits import (
     DEFAULT_SEED,
     SPLITS,
     SplitProportions,
     SplitRecord,
+    normalize_tune_title,
     split_records,
     summarize,
     tune_assignment,
@@ -45,6 +56,12 @@ from accompanist.splits import (
 from accompanist.weimar import load_solos
 
 _UNKNOWN = "unknown"
+
+
+def _tune_group(title: str) -> str:
+    """Cross-source split group for a named tune, or ``""`` when the title is empty."""
+    norm = normalize_tune_title(title)
+    return f"tune:{norm}" if norm else ""
 
 
 def _read_licence(license_path: Path) -> str:
@@ -92,6 +109,7 @@ def _weimar_records(root: Path, licence: str) -> Iterator[SplitRecord]:
             key=solo.key or _UNKNOWN,
             form=solo.template or _UNKNOWN,
             licence=licence,
+            split_group=_tune_group(title),
             extra={"performer": solo.performer, "title": title},
         )
 
@@ -119,7 +137,38 @@ def _filobass_records(root: Path, licence: str) -> Iterator[SplitRecord]:
             key=_UNKNOWN,
             form=_UNKNOWN,
             licence=licence,
+            split_group=_tune_group(track.title),
             extra={"bassist": track.bassist, "title": track.title},
+        )
+
+
+def _jht_records(root: Path, licence: str) -> Iterator[SplitRecord]:
+    for tune in load_jht(root):
+        title = tune.title.strip()
+        yield SplitRecord(
+            source="jht",
+            record_id=f"jht/{title.casefold()}",
+            tune_id=title.casefold() or _UNKNOWN,
+            key=tune.key or _UNKNOWN,
+            form=_UNKNOWN,
+            licence=licence,
+            split_group=_tune_group(title),
+            extra={"meter": tune.meter, "title": title},
+        )
+
+
+def _mma_songs_records(root: Path, licence: str) -> Iterator[SplitRecord]:
+    for song in load_mma_songs(root):
+        title = song.title.strip()
+        yield SplitRecord(
+            source="mma_songs",
+            record_id=f"mma_songs/{song.source_file}",
+            tune_id=title.casefold() or song.source_file,
+            key=song.key or _UNKNOWN,
+            form=_UNKNOWN,
+            licence=licence,
+            split_group=_tune_group(title),
+            extra={"meter": song.meter, "title": title, "file": song.source_file},
         )
 
 
@@ -140,11 +189,21 @@ def _locate_filobass(data_dir: Path) -> Path:
     return find_filobass_root(data_dir / "filobass")
 
 
+def _locate_jht(data_dir: Path) -> Path:
+    return find_jht_root(data_dir / "jht")
+
+
+def _locate_mma_songs(data_dir: Path) -> Path:
+    return find_mma_songs_root(data_dir / "mma_songs")
+
+
 # Append a SourceSpec to add a loader; nothing else changes.
 SOURCES: list[SourceSpec] = [
     SourceSpec("weimar", _locate_weimar, _weimar_records),
     SourceSpec("groove", _locate_groove, _groove_records),
     SourceSpec("filobass", _locate_filobass, _filobass_records),
+    SourceSpec("jht", _locate_jht, _jht_records),
+    SourceSpec("mma_songs", _locate_mma_songs, _mma_songs_records),
 ]
 
 
@@ -200,8 +259,11 @@ def _render_report(summary: dict, notes: list[str], seed: int) -> str:
     lines.append(
         "Train/validation/test splits built by tune across the loaded data "
         "sources, with no tune in two splits. The split is a stable hash of "
-        f"`(seed, source, tune_id)` (seed `{seed}`), so re-running reproduces it "
-        "and adding a source never reshuffles the tunes already placed."
+        f"`(seed, group)` (seed `{seed}`), where the group is a cross-source "
+        "normalised tune title for the chart/performance sources and "
+        "`source:tune_id` for Groove. Re-running reproduces it, a standard shared "
+        "by several sources stays in one split, and adding a source never "
+        "reshuffles the tunes already placed."
     )
     lines.append("")
 
@@ -224,9 +286,11 @@ def _render_report(summary: dict, notes: list[str], seed: int) -> str:
     lines.append("## Per source")
     lines.append("")
     grouping = {
-        "weimar": "tune (solo title)",
+        "weimar": "tune title (shared across chart sources)",
         "groove": "drummer (drums have no tune)",
-        "filobass": "track (one bassline per standard)",
+        "filobass": "tune title (shared across chart sources)",
+        "jht": "tune title (shared across chart sources)",
+        "mma_songs": "tune title (shared across chart sources)",
     }
     for name, src in summary["sources"].items():
         lines.append(f"### {name}")

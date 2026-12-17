@@ -1,0 +1,10 @@
+// Test Waltz
+
+Tempo 180
+Time 3/4
+KeySig G
+
+Groove JazzWaltz
+1    G
+2    Em7    A7    D7
+3    C      /     Cm   * 2
