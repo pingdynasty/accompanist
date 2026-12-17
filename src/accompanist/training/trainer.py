@@ -161,7 +161,8 @@ class M1Trainer:
     - ``weight_decay`` (float): AdamW weight decay (default 0.01).
     - ``grad_clip`` (float): max gradient norm, 0 to disable (default 1.0).
     - ``d_model``, ``n_layers``, ``n_heads``, ``d_ff``, ``max_seq_len``,
-      ``dropout``: model dimensions (see :class:`accompanist.model.ModelConfig`).
+      ``dropout``, ``position``: model dimensions and position encoding (see
+      :class:`accompanist.model.ModelConfig`).
     - ``eval_key_tonic`` (int) / ``eval_key_mode`` (str): the key written into the
       saved checkpoint's meta so ``make eval`` can build scripted performances
       (default C major).
@@ -215,6 +216,7 @@ class M1Trainer:
             d_ff=int(extra.get("d_ff", 1024)),
             max_seq_len=int(extra.get("max_seq_len", 512)),
             dropout=float(extra.get("dropout", 0.0)),
+            position=str(extra.get("position", "learned")),
         )
         if self._seq_len + 1 > model_config.max_seq_len:
             raise ValueError(
