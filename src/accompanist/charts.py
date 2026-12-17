@@ -32,20 +32,47 @@ keys without redefining the progression.
 
 from __future__ import annotations
 
+import random
 from dataclasses import dataclass
 
 __all__ = [
     "NOTE_NAMES",
     "QUALITIES",
+    "GROOVE_POOL",
     "Chord",
     "Chart",
     "BackingSpec",
+    "HumaniseSpec",
     "STANDARD_CHARTS",
     "chart_to_mma",
     "chart_bar_names",
     "enumerate_specs",
+    "make_render_set",
     "unit_id",
 ]
+
+# Jazz/swing grooves used by default when randomising a render set. Each one
+# renders a bass, a chord-comping part and drums (the three parts
+# :func:`accompanist.mma_render.extract_parts` pulls back out), so a render set
+# drawn from the pool spans many feels without leaving any part empty. The pool
+# is a default: a caller passes its own ``grooves`` to widen or narrow it. The
+# operator's anti-overfitting limit (DEL5 stage (a)) is met by drawing a groove
+# per unit from this pool and randomising the humanise parameters below, so the
+# model does not overfit a single MMA pattern.
+GROOVE_POOL: tuple[str, ...] = (
+    "Swing",
+    "Swing1",
+    "Swing2",
+    "EasySwing",
+    "FastSwing",
+    "SlowSwing",
+    "MellowJazz",
+    "ModernJazz",
+    "NiteJazz",
+    "SlowJazz",
+    "JazzCombo",
+    "DescendingJazz",
+)
 
 # Key and root names for the 12 pitch classes, flats preferred. These label the
 # 12 keys a chart is rendered in and name the root of every chord.
@@ -223,6 +250,10 @@ class BackingSpec:
     ``key`` is the key name, ``key_pc`` its pitch class, ``bars_per_chorus`` the
     chart's length and ``choruses`` the number of passes rendered. These fields
     let the duet-pair builder pair a unit with a solo and split it by chart.
+
+    ``rtime``, ``rvolume`` and ``rskip`` are the MMA humanise amounts for this
+    unit (``None`` leaves MMA at its groove defaults). :func:`make_render_set`
+    fills them with per-unit random draws so a render set spans many feels.
     """
 
     chart: str
@@ -232,10 +263,41 @@ class BackingSpec:
     groove: str
     choruses: int
     bars_per_chorus: int
+    rtime: int | None = None
+    rvolume: int | None = None
+    rskip: int | None = None
 
     @property
     def total_bars(self) -> int:
         return self.bars_per_chorus * self.choruses
+
+
+@dataclass(frozen=True)
+class HumaniseSpec:
+    """Inclusive integer ranges for MMA's per-unit humanise parameters.
+
+    Each field is a ``(lo, hi)`` range from which :func:`make_render_set` draws
+    one value per rendered unit, written into the MMA text as an ``Alltracks``
+    directive by :func:`chart_to_mma`:
+
+    - ``rtime``: random onset shift in MIDI ticks, the swing/timing looseness.
+    - ``rvolume``: random velocity variation as a percentage.
+    - ``rskip``: random chance (percent) a note is dropped, thinning the texture.
+
+    The defaults are deliberately gentle: enough variation to stop the model
+    overfitting MMA's exact pattern-based feel (the DEL5 stage (a) limit),
+    small enough that ``rskip`` never empties a part.
+    """
+
+    rtime: tuple[int, int] = (0, 6)
+    rvolume: tuple[int, int] = (0, 20)
+    rskip: tuple[int, int] = (0, 6)
+
+    def __post_init__(self) -> None:
+        for name in ("rtime", "rvolume", "rskip"):
+            lo, hi = getattr(self, name)
+            if lo < 0 or hi < lo:
+                raise ValueError(f"{name} range {(lo, hi)!r} must be 0 <= lo <= hi")
 
 
 def chart_to_mma(
@@ -245,17 +307,33 @@ def chart_to_mma(
     key_pc: int = 0,
     groove: str = "Swing",
     choruses: int = 1,
+    rtime: int | None = None,
+    rvolume: int | None = None,
+    rskip: int | None = None,
 ) -> str:
     """Render a chart in a key to MMA input text.
 
     The chart is transposed by ``key_pc`` semitones and written as ``choruses``
     consecutive passes with continuous MMA bar numbering, under the given tempo
     and groove.
+
+    ``rtime``, ``rvolume`` and ``rskip``, when given, are written as ``Alltracks``
+    humanise directives after the groove, so every part gets the same random
+    timing, velocity and note-skip variation. Each must be a non-negative
+    integer; leaving one ``None`` keeps MMA's groove default for it. These are
+    plain text, so the subprocess is not involved and this stays offline.
     """
     if choruses < 1:
         raise ValueError("choruses must be >= 1")
     transposed = chart.transpose(key_pc)
-    lines = [f"Tempo {tempo}", f"Groove {groove}", ""]
+    lines = [f"Tempo {tempo}", f"Groove {groove}"]
+    for name, value in (("RTime", rtime), ("RVolume", rvolume), ("RSkip", rskip)):
+        if value is None:
+            continue
+        if value < 0:
+            raise ValueError(f"{name} must be a non-negative integer, got {value}")
+        lines.append(f"Alltracks {name} {value}")
+    lines.append("")
     bar = 1
     for _ in range(choruses):
         for chord in transposed.bars:
@@ -313,6 +391,64 @@ def enumerate_specs(
                         groove=groove,
                         choruses=choruses,
                         bars_per_chorus=chart.bars_per_chorus,
+                    )
+                )
+    return specs
+
+
+def make_render_set(
+    *,
+    tempos: list[int],
+    charts: list[str] | None = None,
+    keys: list[int] | None = None,
+    grooves: list[str] | tuple[str, ...] | None = None,
+    humanise: HumaniseSpec | None = None,
+    choruses: int = 1,
+    seed: int = 0,
+) -> list[BackingSpec]:
+    """Build a randomised render set: one groove and humanise draw per unit.
+
+    Enumerates the same chart x key x tempo grid as :func:`enumerate_specs`, but
+    instead of one fixed groove it draws, for each unit, a groove from
+    ``grooves`` (default :data:`GROOVE_POOL`) and an ``rtime``/``rvolume``/
+    ``rskip`` value from the ``humanise`` ranges (default :class:`HumaniseSpec`).
+    All draws come from a single ``random.Random(seed)``, so a given ``seed``
+    yields exactly the same list of specs, while a render set spans many grooves
+    and feels across its units (the DEL5 stage (a) anti-overfitting limit). The
+    draw happens entirely here, offline; MMA is never involved.
+    """
+    groove_pool = list(grooves) if grooves is not None else list(GROOVE_POOL)
+    if not groove_pool:
+        raise ValueError("at least one groove is required")
+    humanise = humanise or HumaniseSpec()
+    chart_names = charts if charts is not None else list(STANDARD_CHARTS)
+    key_pcs = keys if keys is not None else list(range(12))
+    if not tempos:
+        raise ValueError("at least one tempo is required")
+    rng = random.Random(seed)
+    specs: list[BackingSpec] = []
+    for name in chart_names:
+        chart = STANDARD_CHARTS[name]
+        for pc in key_pcs:
+            if not 0 <= pc <= 11:
+                raise ValueError(f"key pitch class {pc} out of range 0..11")
+            for tempo in tempos:
+                groove = rng.choice(groove_pool)
+                rtime = rng.randint(*humanise.rtime)
+                rvolume = rng.randint(*humanise.rvolume)
+                rskip = rng.randint(*humanise.rskip)
+                specs.append(
+                    BackingSpec(
+                        chart=name,
+                        key=NOTE_NAMES[pc],
+                        key_pc=pc,
+                        tempo=tempo,
+                        groove=groove,
+                        choruses=choruses,
+                        bars_per_chorus=chart.bars_per_chorus,
+                        rtime=rtime,
+                        rvolume=rvolume,
+                        rskip=rskip,
                     )
                 )
     return specs

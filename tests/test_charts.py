@@ -8,14 +8,17 @@ MMA input generation as pure Python. No MMA, no subprocess, no network, no
 import pytest
 
 from accompanist.charts import (
+    GROOVE_POOL,
     NOTE_NAMES,
     STANDARD_CHARTS,
     BackingSpec,
     Chart,
     Chord,
+    HumaniseSpec,
     chart_bar_names,
     chart_to_mma,
     enumerate_specs,
+    make_render_set,
     unit_id,
 )
 
@@ -221,3 +224,123 @@ def test_enumerate_specs_requires_tempo():
 
 def test_unit_id_stem():
     assert unit_id("blues_major", "Eb", 160) == "blues_major_Eb_160bpm"
+
+
+# --- Humanise directives and randomised render sets ---
+
+
+def test_chart_to_mma_without_humanise_has_no_alltracks_lines():
+    text = chart_to_mma(STANDARD_CHARTS["ii_V_I"], tempo=120, groove="Swing")
+    assert "Alltracks" not in text
+    # Header stays Tempo then Groove then a blank line before the bars.
+    lines = text.splitlines()
+    assert lines[:3] == ["Tempo 120", "Groove Swing", ""]
+
+
+def test_chart_to_mma_emits_requested_humanise_directives():
+    text = chart_to_mma(
+        STANDARD_CHARTS["ii_V_I"],
+        tempo=120,
+        groove="Swing",
+        rtime=5,
+        rvolume=20,
+        rskip=3,
+    )
+    lines = text.splitlines()
+    assert lines[0] == "Tempo 120"
+    assert lines[1] == "Groove Swing"
+    assert lines[2:5] == [
+        "Alltracks RTime 5",
+        "Alltracks RVolume 20",
+        "Alltracks RSkip 3",
+    ]
+    # Bars still follow after a blank separator and number continuously.
+    bar_lines = [ln for ln in lines if ln and ln[0].isdigit()]
+    assert bar_lines == ["1 Dm7", "2 G7", "3 Cmaj7", "4 Cmaj7"]
+
+
+def test_chart_to_mma_omits_unset_humanise_params():
+    text = chart_to_mma(STANDARD_CHARTS["ii_V_I"], tempo=120, rvolume=15)
+    assert "Alltracks RVolume 15" in text
+    assert "RTime" not in text
+    assert "RSkip" not in text
+
+
+def test_chart_to_mma_rejects_negative_humanise():
+    with pytest.raises(ValueError):
+        chart_to_mma(STANDARD_CHARTS["ii_V_I"], tempo=120, rtime=-1)
+
+
+def test_humanise_spec_rejects_bad_range():
+    with pytest.raises(ValueError):
+        HumaniseSpec(rtime=(5, 1))
+    with pytest.raises(ValueError):
+        HumaniseSpec(rskip=(-1, 3))
+
+
+def _humanise_tuple(spec):
+    return (spec.rtime, spec.rvolume, spec.rskip)
+
+
+def test_make_render_set_is_deterministic_under_a_fixed_seed():
+    kwargs = dict(charts=["blues_major"], tempos=[120, 160], seed=7)
+    first = make_render_set(**kwargs)
+    second = make_render_set(**kwargs)
+    assert first == second
+    # Every unit of the grid is present (chart x 12 keys x 2 tempos).
+    assert len(first) == 12 * 2
+
+
+def test_make_render_set_varies_with_seed():
+    a = make_render_set(charts=["blues_major"], tempos=[120], seed=1)
+    b = make_render_set(charts=["blues_major"], tempos=[120], seed=2)
+    assert a != b
+
+
+def test_make_render_set_spans_many_grooves_and_feels():
+    specs = make_render_set(tempos=[120, 160, 200], seed=3)
+    grooves = {s.groove for s in specs}
+    feels = {_humanise_tuple(s) for s in specs}
+    # A render set spans many grooves and humanise feels (anti-overfitting).
+    assert len(grooves) > 1
+    assert len(feels) > 1
+    # Draws stay inside the pool and the default humanise ranges.
+    assert grooves <= set(GROOVE_POOL)
+    for spec in specs:
+        assert 0 <= spec.rtime <= 6
+        assert 0 <= spec.rvolume <= 20
+        assert 0 <= spec.rskip <= 6
+
+
+def test_make_render_set_respects_custom_grooves_and_humanise():
+    specs = make_render_set(
+        charts=["ii_V_I"],
+        tempos=[120],
+        grooves=["Swing", "BossaNova"],
+        humanise=HumaniseSpec(rtime=(2, 2), rvolume=(0, 0), rskip=(1, 1)),
+        seed=0,
+    )
+    assert {s.groove for s in specs} <= {"Swing", "BossaNova"}
+    for spec in specs:
+        assert spec.rtime == 2
+        assert spec.rvolume == 0
+        assert spec.rskip == 1
+
+
+def test_make_render_set_specs_carry_chart_metadata():
+    specs = make_render_set(charts=["ii_V_I"], tempos=[90], choruses=2, seed=0)
+    assert len(specs) == 12
+    for spec in specs:
+        assert isinstance(spec, BackingSpec)
+        assert spec.chart == "ii_V_I"
+        assert spec.bars_per_chorus == 4
+        assert spec.total_bars == 8
+        assert spec.key == NOTE_NAMES[spec.key_pc]
+
+
+def test_make_render_set_rejects_empty_grooves_and_tempos():
+    with pytest.raises(ValueError):
+        make_render_set(tempos=[120], grooves=[])
+    with pytest.raises(ValueError):
+        make_render_set(tempos=[])
+
