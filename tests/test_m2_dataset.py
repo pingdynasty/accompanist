@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import mido
 import pytest
 
 from accompanist.charts import make_render_set
@@ -205,6 +206,67 @@ def test_jazzsamba_adapter_horns_and_bass(config, tokenizer):
     parts = tokenizer.decode_parts_ids(pair.ids).parts
     # First horn is the performer, second horn the melodic voice, plus the bass.
     assert set(parts) == {"performer", "melodic", "bass"}
+
+
+# -- stage (c) over the real loaders (no MMA, no $DATA_DIR) -----------------
+def _write_drum_midi(path: Path, *, beats: int = 4, stack: int = 5) -> None:
+    """A drum MIDI with ``stack`` simultaneous hits on each of ``beats`` beats.
+
+    Written with raw MIDI so ``load_groove`` reads it through its own tokenizer:
+    a beat with five coincident hits needs more than the band's four voices,
+    which is exactly the drum polyphony the Groove loader's wider voice budget
+    exists for.
+    """
+    pitches = [36, 38, 42, 46, 49][:stack]
+    mid = mido.MidiFile(ticks_per_beat=480)
+    track = mido.MidiTrack()
+    mid.tracks.append(track)
+    for beat in range(beats):
+        for i, pitch in enumerate(pitches):
+            gap = 240 if (beat > 0 and i == 0) else 0
+            track.append(mido.Message("note_on", note=pitch, velocity=100, channel=9, time=gap))
+        for i, pitch in enumerate(pitches):
+            dur = 240 if i == 0 else 0
+            track.append(mido.Message("note_off", note=pitch, velocity=0, channel=9, time=dur))
+    mid.save(str(path))
+
+
+def test_build_stage_c_groove_polyphony_uses_loader_voice_budget(
+    tmp_path, config, tokenizer
+):
+    """build_stage_c must not force the 4-voice band tokenizer on Groove.
+
+    A real drum performance stacks more than four coincident hits; the Groove
+    loader reads it with its own wider voice budget, and the builder thins each
+    part to the band budget only when it assembles the score. Forcing the band
+    tokenizer onto the loader (the earlier bug) rejected the performance while
+    merely reading its notes.
+    """
+    groove_dir = tmp_path / "groove"
+    groove_dir.mkdir()
+    _write_drum_midi(groove_dir / "perf.mid", beats=4, stack=5)
+    (groove_dir / "info.csv").write_text(
+        "id,style,bpm,time_signature,split,midi_filename\n"
+        "drummerX/s1/1,jazz/swing,140,4-4,train,perf.mid\n"
+    )
+
+    # No filobass/ or jazzsamba/ under tmp_path, so only Groove contributes.
+    pairs, stats = builder.build_stage_c(tmp_path, config, tokenizer, min_len=4)
+
+    assert stats["filobass"] == "not present"
+    assert stats["jazzsamba"] == "not present"
+    assert stats["groove"] == {"performances": 1, "pairs": 1}
+    assert len(pairs) == 1
+    pair = pairs[0]
+    assert pair.source == "groove" and not pair.synthetic and pair.stage == "c"
+    assert pair.tune_id == "drummerX"
+    # The drums survive, thinned to the band's voice budget.
+    score = tokenizer.decode_parts_ids(pair.ids)
+    assert set(score.parts) == {"drums"}
+    starts: dict[float, int] = {}
+    for note in score.parts["drums"]:
+        starts[note.start] = starts.get(note.start, 0) + 1
+    assert max(starts.values()) <= config.num_voices
 
 
 # -- holdout + full dataset write -------------------------------------------
