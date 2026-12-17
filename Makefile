@@ -1,4 +1,4 @@
-.PHONY: test lint format eval-smoke eval train
+.PHONY: test lint format eval-smoke eval train train-wait
 
 # The project venv's bin is on PATH (set in the loop's loop.env, which also sets
 # DATA_DIR and RUNS_DIR). Gates run on CPU, offline, with no MIDI hardware.
@@ -26,8 +26,15 @@ eval-smoke:
 eval:
 	python scripts/eval.py $(ARGS)
 
-# Training run with a wall-clock cap, resumable from a checkpoint (DEL4+). Runs
-# only in Worker tasks, never in a gate. Writes to $$RUNS_DIR/<run-id>/.
-# Example: make train ARGS="--config configs/m1.toml --max-minutes 110"
+# Training run with a wall-clock cap, resumable from a checkpoint (DEL4+). Starts
+# the run DETACHED and returns at once; the run writes to $$RUNS_DIR/<run-id>/.
+# Runs only in Worker tasks, never in a gate.
+# Example: make train ARGS="--config configs/m1.toml --run-id m1-001 --max-minutes 110"
 train:
 	python scripts/train.py $(ARGS)
+
+# Wait on a detached run: exit 0 finished, 1 failed, 3 still running (rerun to
+# keep waiting). Waits up to $$TRAIN_WAIT seconds (default 480). Never in a gate.
+# Example: make train-wait RUN=m1-001
+train-wait:
+	python scripts/train.py --wait $(RUN)

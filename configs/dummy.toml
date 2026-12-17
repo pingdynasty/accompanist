@@ -1,0 +1,6 @@
+# Tiny CPU config that exercises the training runner end to end in seconds.
+# It drives the dummy trainer (plain gradient descent on a quadratic); it is not
+# a model config. Real training configs ship with the model.
+model = "dummy"
+steps = 50
+seed = 0
