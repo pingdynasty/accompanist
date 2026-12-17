@@ -13,12 +13,20 @@ from accompanist.charts import (
     BackingSpec,
     Chart,
     Chord,
+    chart_bar_names,
     chart_to_mma,
     enumerate_specs,
     unit_id,
 )
 
-EXPECTED_BARS = {"blues_major": 12, "ii_V_I": 4, "circle_of_fifths": 8}
+EXPECTED_BARS = {
+    "blues_major": 12,
+    "blues_minor": 12,
+    "ii_V_I": 4,
+    "circle_of_fifths": 8,
+    "rhythm_changes": 32,
+    "modal_vamp": 2,
+}
 
 
 def test_all_standard_charts_present():
@@ -51,6 +59,83 @@ def test_circle_of_fifths_moves_by_fourths():
     roots = [c.root for c in STANDARD_CHARTS["circle_of_fifths"].bars]
     assert roots == [0, 5, 10, 3, 8, 1, 6, 11]
     assert all(c.quality == "7" for c in STANDARD_CHARTS["circle_of_fifths"].bars)
+
+
+def test_blues_minor_form_in_c():
+    bars = STANDARD_CHARTS["blues_minor"].bars
+    assert [(c.root, c.quality) for c in bars] == [
+        (0, "m7"),
+        (5, "m7"),
+        (0, "m7"),
+        (0, "m7"),
+        (5, "m7"),
+        (5, "m7"),
+        (0, "m7"),
+        (0, "m7"),
+        (8, "7"),
+        (7, "7"),
+        (0, "m7"),
+        (7, "7"),
+    ]
+
+
+def test_rhythm_changes_is_aaba_32_bars():
+    bars = STANDARD_CHARTS["rhythm_changes"].bars
+    assert len(bars) == 32
+    a_section = [(c.root, c.quality) for c in bars[0:8]]
+    expected_a = [
+        (0, "maj7"),
+        (9, "m7"),
+        (2, "m7"),
+        (7, "7"),
+        (0, "maj7"),
+        (0, "7"),
+        (5, "maj7"),
+        (7, "7"),
+    ]
+    assert a_section == expected_a
+    # A A B A: the three A sections (bars 0-7, 8-15, 24-31) are identical.
+    assert [(c.root, c.quality) for c in bars[8:16]] == expected_a
+    assert [(c.root, c.quality) for c in bars[24:32]] == expected_a
+    # Bridge (bars 16-23): dominant cycle III7 VI7 II7 V7, two bars each.
+    bridge = [(c.root, c.quality) for c in bars[16:24]]
+    assert bridge == [
+        (4, "7"),
+        (4, "7"),
+        (9, "7"),
+        (9, "7"),
+        (2, "7"),
+        (2, "7"),
+        (7, "7"),
+        (7, "7"),
+    ]
+
+
+def test_modal_vamp_is_two_chord_dorian_cell():
+    bars = STANDARD_CHARTS["modal_vamp"].bars
+    assert [(c.root, c.quality) for c in bars] == [(0, "m7"), (5, "7")]
+
+
+def test_new_charts_transpose_to_several_keys():
+    # blues_minor in C, F and A: tonic root tracks the key.
+    for pc in (0, 5, 9):
+        bars = STANDARD_CHARTS["blues_minor"].transpose(pc).bars
+        assert bars[0].root == pc and bars[0].quality == "m7"
+        # bar 9 is the V7, a perfect fifth (7 semitones) above the tonic.
+        assert bars[9] == Chord((pc + 7) % 12, "7")
+    # rhythm_changes bridge head in G (pc 7): III7 is B7 (root 11).
+    rc_g = STANDARD_CHARTS["rhythm_changes"].transpose(7)
+    assert rc_g.bars[16] == Chord(11, "7")
+    # modal_vamp in D (pc 2): Dm7 then G7.
+    mv_d = STANDARD_CHARTS["modal_vamp"].transpose(2)
+    assert [(c.root, c.quality) for c in mv_d.bars] == [(2, "m7"), (7, "7")]
+
+
+def test_chart_bar_names_renders_one_chorus():
+    assert chart_bar_names(STANDARD_CHARTS["modal_vamp"], key_pc=2) == ["Dm7", "G7"]
+    names = chart_bar_names(STANDARD_CHARTS["ii_V_I"])
+    assert names == ["Dm7", "G7", "Cmaj7", "Cmaj7"]
+    assert len(chart_bar_names(STANDARD_CHARTS["rhythm_changes"])) == 32
 
 
 def test_chord_transpose_wraps_octave():

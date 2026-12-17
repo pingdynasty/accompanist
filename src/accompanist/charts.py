@@ -13,9 +13,17 @@ is one pass through the progression. Three standard charts are defined:
 
 - ``blues_major``: the 12-bar major blues (``I7 IV7 I7 I7 | IV7 IV7 I7 I7 |
   V7 IV7 I7 V7``), 12 bars per chorus.
+- ``blues_minor``: the 12-bar minor blues (``i7 iv7 i7 i7 | iv7 iv7 i7 i7 |
+  bVI7 V7 i7 V7``), 12 bars per chorus.
 - ``ii_V_I``: the ii-V-I cell (``iim7 V7 Imaj7 Imaj7``), 4 bars per chorus.
 - ``circle_of_fifths``: a cycle of dominant sevenths moving by ascending fourths
   around the circle (``I7 IV7 bVII7 bIII7 bVI7 bII7 V7...``), 8 bars per chorus.
+- ``rhythm_changes``: the 32-bar AABA "I Got Rhythm" form reduced to one chord
+  per bar. The A section is ``Imaj7 vim7 iim7 V7 | Imaj7 I7 IVmaj7 V7`` and the
+  B section (bridge) the dominant cycle ``III7 III7 VI7 VI7 | II7 II7 V7 V7``,
+  giving A A B A over 32 bars.
+- ``modal_vamp``: a two-chord dorian vamp (``im7 IV7``), 2 bars per chorus, the
+  reduced modal cell behind tunes such as "Maiden Voyage".
 
 A :class:`Chord` carries a pitch-class root (0-11) and a quality; transposing a
 chart adds a key offset to every root modulo 12, so a chart renders in all 12
@@ -34,6 +42,7 @@ __all__ = [
     "BackingSpec",
     "STANDARD_CHARTS",
     "chart_to_mma",
+    "chart_bar_names",
     "enumerate_specs",
     "unit_id",
 ]
@@ -129,6 +138,75 @@ STANDARD_CHARTS: dict[str, Chart] = {
             (0, "maj7"),
         ),
     ),
+    # 12-bar minor blues: i7 iv7 i7 i7 | iv7 iv7 i7 i7 | bVI7 V7 i7 V7 (in C).
+    "blues_minor": _chart(
+        "blues_minor",
+        (
+            (0, "m7"),
+            (5, "m7"),
+            (0, "m7"),
+            (0, "m7"),
+            (5, "m7"),
+            (5, "m7"),
+            (0, "m7"),
+            (0, "m7"),
+            (8, "7"),
+            (7, "7"),
+            (0, "m7"),
+            (7, "7"),
+        ),
+    ),
+    # 32-bar AABA rhythm changes, one chord per bar. A: Imaj7 vim7 iim7 V7 |
+    # Imaj7 I7 IVmaj7 V7. Bridge: III7 III7 VI7 VI7 | II7 II7 V7 V7 (in C).
+    "rhythm_changes": _chart(
+        "rhythm_changes",
+        (
+            # A1
+            (0, "maj7"),
+            (9, "m7"),
+            (2, "m7"),
+            (7, "7"),
+            (0, "maj7"),
+            (0, "7"),
+            (5, "maj7"),
+            (7, "7"),
+            # A2
+            (0, "maj7"),
+            (9, "m7"),
+            (2, "m7"),
+            (7, "7"),
+            (0, "maj7"),
+            (0, "7"),
+            (5, "maj7"),
+            (7, "7"),
+            # B (bridge)
+            (4, "7"),
+            (4, "7"),
+            (9, "7"),
+            (9, "7"),
+            (2, "7"),
+            (2, "7"),
+            (7, "7"),
+            (7, "7"),
+            # A3
+            (0, "maj7"),
+            (9, "m7"),
+            (2, "m7"),
+            (7, "7"),
+            (0, "maj7"),
+            (0, "7"),
+            (5, "maj7"),
+            (7, "7"),
+        ),
+    ),
+    # Two-chord dorian vamp: im7 IV7 (in C), the reduced modal cell.
+    "modal_vamp": _chart(
+        "modal_vamp",
+        (
+            (0, "m7"),
+            (5, "7"),
+        ),
+    ),
     # Dominant sevenths moving by ascending perfect fourth (+5 semitones), the
     # circle of fifths, for eight bars: C7 F7 Bb7 Eb7 Ab7 Db7 Gb7 B7 (in C).
     "circle_of_fifths": _chart(
@@ -184,6 +262,16 @@ def chart_to_mma(
             lines.append(f"{bar} {chord.mma_name()}")
             bar += 1
     return "\n".join(lines) + "\n"
+
+
+def chart_bar_names(chart: Chart, key_pc: int = 0) -> list[str]:
+    """The MMA chord name of each bar for one chorus of a chart in a key.
+
+    The chart is transposed by ``key_pc`` semitones; the returned list has one
+    chord name per bar, in order, so a caller can write a plain chord chart
+    without the MMA tempo, groove or bar-number scaffolding.
+    """
+    return [chord.mma_name() for chord in chart.transpose(key_pc).bars]
 
 
 def unit_id(chart: str, key: str, tempo: int) -> str:
