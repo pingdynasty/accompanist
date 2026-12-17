@@ -24,3 +24,19 @@ drum MIDI per performance, each two bars of 4/4 General MIDI percussion.
   split, relative `midi_filename`, …).
 - three drum MIDIs with distinct styles, tempos and splits: `rock` (120 bpm,
   train), `jazz/swing` (140 bpm, test) and `funk/groove1` (100 bpm, validation).
+
+## filobass/
+
+A miniature stand-in for the FiloBass dataset, used by the loader tests so they
+need no `$DATA_DIR`. It mirrors the real layout: bass transcriptions in
+`midi_fully_aligned/`, a score MIDI in `midi_from_score/` carrying the notated
+tempo the fully-aligned file omits, and the `notebooks_and_scripts/note_data.csv`
+table whose `player` column names the bassist. Regenerate it with
+`python make_filobass_fixture.py`.
+
+- `Tune-One` — two bars of a 4/4 bass line (with one double stop) at the nominal
+  120 bpm fully-aligned tempo; its score file gives 132 bpm and `note_data.csv`
+  names the bassist.
+- `Tune-Two` — a second two-bar bass line with no score file and no
+  `note_data.csv` row, so it loads with a tokenized sequence but no tempo or
+  bassist.
