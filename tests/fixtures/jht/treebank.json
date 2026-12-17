@@ -1,0 +1,33 @@
+[
+  {
+    "title": "Blue Test",
+    "composers": "Tester, A.",
+    "year": 1960,
+    "meter": {"numerator": 4, "denominator": 4},
+    "key": "C",
+    "turnaround": 2,
+    "measures": [1, 1, 2, 4],
+    "beats": [1, 3, 1, 1],
+    "chords": ["C^7", "A7", "Dm7", "G7"]
+  },
+  {
+    "title": "Waltz Test",
+    "composers": "Tester, B.",
+    "year": 1972,
+    "meter": {"numerator": 3, "denominator": 4},
+    "key": "G",
+    "measures": [1, 1, 1, 2],
+    "beats": [1, 2, 3, 1],
+    "chords": ["Gm7", "C7", "F^7", "Bb^7"]
+  },
+  {
+    "title": "Odd Test",
+    "composers": "Tester, C.",
+    "year": 1985,
+    "meter": {"numerator": 4, "denominator": 4},
+    "key": "F",
+    "measures": [1, 1],
+    "beats": [1, 5],
+    "chords": ["F7", "Bb7"]
+  }
+]
