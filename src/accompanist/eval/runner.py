@@ -18,6 +18,7 @@ from .metrics import MetricResult, constant_chart, model_free_metrics
 from .model import Checkpoint, load_checkpoint
 from .reference import load_reference, reference_baseline
 from .report import RunRecord, load_baseline, write_outputs
+from .responsiveness import responsiveness
 from .scripted import scripted_performances
 from .sequences import OnsetEvent, iter_onsets
 from .theory import chord_pitch_classes
@@ -58,6 +59,8 @@ def evaluate_checkpoint(
         chart = constant_chart(chord_pitch_classes(ckpt.chord_label))
 
     results = model_free_metrics(onsets, ckpt.config, key=ckpt.key, chart=chart)
+    if ckpt.key is not None:
+        results["responsiveness"] = responsiveness(ckpt.model, ckpt.config, ckpt.key)
 
     n_performances = len(scripted_performances(ckpt.key)) if ckpt.key else 0
     run_id = _run_id(ckpt.name)

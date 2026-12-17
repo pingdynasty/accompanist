@@ -142,12 +142,30 @@ def render_report(
             f"{_previous_cell(name, res.value, previous)} |"
         )
     lines.append("")
-    model_dependent = ["prediction_accuracy / NLL", "responsiveness", "timing_error"]
+    if "responsiveness" in results:
+        lines.append(_responsiveness_summary(results["responsiveness"]))
+        lines.append("")
+    model_dependent = ["prediction_accuracy / NLL", "timing_error"]
     lines.append(
         "Model-dependent metrics not yet implemented: " + ", ".join(model_dependent) + "."
     )
     lines.append("")
     return "\n".join(lines)
+
+
+def _responsiveness_summary(res: MetricResult) -> str:
+    """One line reporting the responsiveness pass/fail and reaction lags."""
+    details = res.details or {}
+    responded = details.get("responded", 0)
+    total = details.get("total", 0)
+    threshold = details.get("threshold_beats")
+    verdict = "PASS" if details.get("passed") else "FAIL"
+    mean = "n/a" if res.value is None else f"{res.value:.2f}"
+    thr = "n/a" if threshold is None else f"{threshold:.2f}"
+    return (
+        f"Responsiveness: {verdict} -- responded on {responded}/{total} applicable "
+        f"stimuli, mean reaction lag {mean} beats, pass criterion <= {thr} beats."
+    )
 
 
 def write_outputs(
