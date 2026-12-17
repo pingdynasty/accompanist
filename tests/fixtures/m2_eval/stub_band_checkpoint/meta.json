@@ -1,0 +1,11 @@
+{
+  "format": "accompanist-m2-stub-v1",
+  "tokenizer": {
+    "steps_per_beat": 4,
+    "beats_per_bar": 4,
+    "num_voices": 4,
+    "part_names": ["performer", "bass", "piano", "drums", "melodic"]
+  },
+  "swing_offset": 0.08,
+  "key": {"tonic": 0, "mode": "major"}
+}
