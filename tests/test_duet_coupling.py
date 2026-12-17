@@ -6,7 +6,11 @@ network, ``$DATA_DIR`` or the GPU.
 
 from accompanist.duet_coupling import (
     CouplingParams,
+    band_coupling_stats,
+    couple_band_to_performer,
     couple_bass_to_performer,
+    couple_drums_to_performer,
+    couple_piano_to_performer,
     coupling_stats,
     performer_onset_rate,
 )
@@ -101,3 +105,116 @@ def test_stats_show_bass_busier_when_soloist_sparse():
 
 def test_empty_bass_returns_empty():
     assert couple_bass_to_performer(performer([1, 1]), [], CouplingParams()) == []
+
+
+# ---------------------------------------------------------------------------
+# M2 band coupling: piano lays out / fills, drums simplify, band dispatch.
+# ---------------------------------------------------------------------------
+def piano_chords(num_beats: int) -> list[Note]:
+    """A three-note comping chord struck on each beat."""
+    notes: list[Note] = []
+    for beat in range(num_beats):
+        for pitch in (60, 64, 67):
+            notes.append(Note(pitch, 65, float(beat), float(beat) + 1.0, 0))
+    return notes
+
+
+def drums_with_offbeats(num_beats: int) -> list[Note]:
+    """A kick on each beat and a hat on each off-beat."""
+    kicks = [Note(36, 100, float(b), float(b) + 0.25, 0) for b in range(num_beats)]
+    hats = [Note(42, 70, b + 0.5, b + 0.75, 0) for b in range(num_beats)]
+    return kicks + hats
+
+
+def test_piano_lays_out_when_soloist_busy():
+    params = CouplingParams()
+    piano = piano_chords(4)
+    coupled = couple_piano_to_performer(performer([3, 3, 3, 3]), piano, params)
+    # Every beat is busy, so the piano lays out entirely.
+    assert coupled == []
+
+
+def test_piano_fills_when_soloist_sparse():
+    params = CouplingParams()
+    piano = piano_chords(4)
+    coupled = couple_piano_to_performer([], piano, params)
+    # Soloist lays out everywhere, so the piano fills: more onsets than played.
+    assert len(coupled) > len(piano)
+    # Fills land off the beat (midpoints) and repeat pitches already played.
+    added = [n for n in coupled if abs(n.start - round(n.start)) > 1e-9]
+    assert added
+    assert {n.pitch for n in coupled} <= {n.pitch for n in piano}
+
+
+def test_piano_unchanged_when_medium():
+    params = CouplingParams()
+    piano = piano_chords(4)
+    coupled = couple_piano_to_performer(performer([1, 1, 1, 1]), piano, params)
+    assert _onset_pitch(coupled) == _onset_pitch(piano)
+
+
+def test_drums_simplify_under_busy_soloist():
+    params = CouplingParams()
+    drums = drums_with_offbeats(4)
+    coupled = couple_drums_to_performer(performer([3, 3, 3, 3]), drums, params)
+    # Busy everywhere: off-beat hats are dropped, on-beat kicks kept.
+    assert all(abs(n.start - round(n.start)) < 1e-9 for n in coupled)
+    assert {n.pitch for n in coupled} == {36}
+    assert len(coupled) == 4
+
+
+def test_drums_unchanged_when_soloist_sparse():
+    params = CouplingParams()
+    drums = drums_with_offbeats(4)
+    coupled = couple_drums_to_performer([], drums, params)
+    assert _onset_pitch(coupled) == _onset_pitch(drums)
+
+
+def test_drums_keep_percussion_pitches():
+    params = CouplingParams()
+    drums = drums_with_offbeats(4)
+    coupled = couple_drums_to_performer(performer([3, 3, 3, 3]), drums, params)
+    assert {n.pitch for n in coupled} <= {n.pitch for n in drums}
+
+
+def test_couple_band_dispatches_and_leaves_melodic_untouched():
+    params = CouplingParams()
+    perf = performer([3, 3, 3, 3])
+    melodic = [Note(67, 80, 0.5, 1.0, 0), Note(69, 80, 1.5, 2.0, 0)]
+    band = {
+        "bass": walking_bass(4),
+        "piano": piano_chords(4),
+        "drums": drums_with_offbeats(4),
+        "melodic": melodic,
+    }
+    coupled = couple_band_to_performer(perf, band, params)
+    assert set(coupled) == set(band)
+    # Each accompaniment part reacted; the melodic voice passed through verbatim.
+    assert coupled["piano"] == []  # laid out under a busy soloist
+    assert all(abs(n.start - round(n.start)) < 1e-9 for n in coupled["drums"])
+    assert _onset_pitch(coupled["melodic"]) == _onset_pitch(melodic)
+
+
+def test_band_coupling_stats_show_per_part_effect():
+    params = CouplingParams()
+    # Busy on the first bar, laying out on the second.
+    perf = performer([3, 3, 3, 3, 0, 0, 0, 0])
+    band = {
+        "bass": walking_bass(8),
+        "piano": piano_chords(8),
+        "drums": drums_with_offbeats(8),
+    }
+    coupled = couple_band_to_performer(perf, band, params)
+    stats = band_coupling_stats(perf, band, coupled, params)
+    assert set(stats) == {"bass", "piano", "drums"}
+    # Bass and piano are busier where the soloist is sparse than where busy.
+    for part in ("bass", "piano"):
+        per_beat = stats[part]["coupled_onsets_per_beat"]
+        assert per_beat["sparse"] > per_beat["busy"]
+    # Drums thin under a busy soloist relative to the original.
+    drum = stats["drums"]
+    assert drum["coupled_onsets_per_beat"]["busy"] < drum["original_onsets_per_beat"]["busy"]
+
+
+def _onset_pitch(notes: list[Note]) -> list[tuple[float, int]]:
+    return sorted((round(n.start, 6), n.pitch) for n in notes)
