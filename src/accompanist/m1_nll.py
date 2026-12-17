@@ -39,6 +39,23 @@ sees beyond the model's context. When a sequence fits in the context the whole
 sequence is run once and the per-position logits are read off directly; the causal
 attention guarantees a position's logits depend only on earlier tokens, so a
 position's NLL never depends on later tokens either way.
+
+Making long sequences tractable
+-------------------------------
+A duet pair is tens of thousands of tokens, far longer than the context, so most
+scored positions sit past the first ``max_seq_len`` tokens and each needs its own
+trailing-``max_seq_len`` window (the model uses learned absolute positions, so a
+window cannot be shared across positions without changing what each position
+attends to). Scoring one window per position with a separate forward pass is
+correct but runs a forward pass per token. :meth:`M1NLLScorer.token_nlls` keeps
+exactly the same per-position windows but evaluates them in batches: the scored
+positions within the first ``max_seq_len`` tokens are read from a single forward
+pass over the leading prefix, and the remaining positions are grouped into
+batches of fixed-length windows and run together. The context each position sees
+is unchanged (its trailing ``max_seq_len`` tokens), so the per-token NLLs are the
+same as the one-window-per-position path within float tolerance; only the number
+of forward passes drops. :meth:`token_nll_at` is kept as the reference path the
+batched path is checked against.
 """
 
 from __future__ import annotations
@@ -119,14 +136,18 @@ class M1NLLScorer:
         max_seq_len: int,
         config: TokenizerConfig | None = None,
         accompaniment_voice: int = ACCOMPANIMENT_VOICE,
+        batch_size: int = 256,
     ) -> None:
         if max_seq_len < 1:
             raise ValueError("max_seq_len must be >= 1")
+        if batch_size < 1:
+            raise ValueError("batch_size must be >= 1")
         self.net = net
         self.vocab = vocab
         self.max_seq_len = max_seq_len
         self.config = config
         self.accompaniment_voice = accompaniment_voice
+        self.batch_size = batch_size
         net.eval()
 
     @classmethod
@@ -180,19 +201,46 @@ class M1NLLScorer:
         return -self.target_logprobs_at(ids, pos)[int(ids[pos])]
 
     def token_nlls(self, ids: Sequence[int]) -> list[float]:
-        """Per-token NLL for every accompaniment token in ``ids``, in index order."""
+        """Per-token NLL for every accompaniment token in ``ids``, in index order.
+
+        Equivalent to ``[self.token_nll_at(ids, pos) for pos in
+        self.accompaniment_indices(ids)]`` but evaluated in batches so a long
+        sequence takes a handful of forward passes instead of one per token. Each
+        scored position still sees exactly its trailing ``max_seq_len`` tokens:
+        positions within the first ``max_seq_len`` tokens are read from one
+        forward pass over the leading prefix (their full causal context), and
+        later positions are grouped into batches of their own fixed-length
+        trailing windows. Results match the per-position path within float
+        tolerance.
+        """
         import torch
 
         indices = self.accompaniment_indices(ids)
         if not indices:
             return []
-        length = len(ids)
-        if length <= self.max_seq_len:
-            with torch.no_grad():
-                logits = self.net(torch.tensor([[int(t) for t in ids]], dtype=torch.long))[0]
+        ml = self.max_seq_len
+        id_tensor = torch.tensor([int(t) for t in ids], dtype=torch.long)
+        nll: dict[int, float] = {}
+
+        prefix_positions = [pos for pos in indices if pos <= ml]
+        windowed_positions = [pos for pos in indices if pos > ml]
+
+        with torch.no_grad():
+            if prefix_positions:
+                prefix_len = min(len(ids), ml)
+                logits = self.net(id_tensor[:prefix_len].unsqueeze(0))[0]
                 logp = torch.log_softmax(logits.double(), dim=-1)
-            return [-float(logp[pos - 1, int(ids[pos])]) for pos in indices]
-        return [self.token_nll_at(ids, pos) for pos in indices]
+                for pos in prefix_positions:
+                    nll[pos] = -float(logp[pos - 1, int(id_tensor[pos])])
+            for start in range(0, len(windowed_positions), self.batch_size):
+                chunk = windowed_positions[start : start + self.batch_size]
+                windows = torch.stack([id_tensor[pos - ml : pos] for pos in chunk])
+                logits = self.net(windows)[:, -1, :]
+                logp = torch.log_softmax(logits.double(), dim=-1)
+                for row, pos in enumerate(chunk):
+                    nll[pos] = -float(logp[row, int(id_tensor[pos])])
+
+        return [nll[pos] for pos in indices]
 
     def nll(self, pairs: Sequence[Sequence[int]]) -> SplitNLL:
         """NLL per accompaniment token over ``pairs`` (one duet sequence each)."""

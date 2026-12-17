@@ -15,10 +15,18 @@ or the ids would not be valid for the model.
 
 It is offline and deterministic: no MMA, no subprocess, no network, no GPU.
 
+Each scored position is scored on its full trailing context (its trailing
+``max_seq_len`` tokens), evaluated in batches so a long sequence takes a handful
+of forward passes rather than one per token. A duet pair is tens of thousands of
+tokens, so scoring every pair in a split is still many hours of CPU; ``--max-pairs``
+scores a deterministic, evenly-spaced subsample of pairs per split so the number
+can be produced within a compute budget, at the cost of reporting over a subset
+of pairs (the token set scored on each pair is unchanged).
+
 Example::
 
     python scripts/score_m1_nll.py --checkpoint "$RUNS_DIR/m1-duet-001/checkpoints/step_5000.ckpt" \
-        --dataset "$RUNS_DIR/m1_duet_pairs_nll"
+        --dataset "$RUNS_DIR/m1_duet_pairs_nll" --max-pairs 60
 """
 
 from __future__ import annotations
@@ -54,10 +62,38 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--max-pairs",
+        type=int,
+        default=None,
+        help=(
+            "score at most this many pairs per split, chosen as a deterministic, "
+            "evenly-spaced subsample across the split's pairs (default: all pairs). "
+            "Each scored position is still scored on its full trailing context; "
+            "only the set of pairs is reduced, to fit a compute budget."
+        ),
+    )
+    parser.add_argument(
         "--out",
         help="optional path to write the JSON report (printed to stdout regardless)",
     )
     return parser.parse_args(argv)
+
+
+def evenly_spaced_indices(n_total: int, max_pairs: int | None) -> list[int]:
+    """Deterministic evenly-spaced pair indices for an optional subsample.
+
+    Returns every index ``range(n_total)`` when ``max_pairs`` is ``None`` or is at
+    least ``n_total``; otherwise ``max_pairs`` indices spread across ``[0,
+    n_total)`` as ``int(i * n_total / max_pairs)``. The step is at least one, so
+    the indices are strictly increasing and distinct, and the spread covers the
+    whole split (the pairs are grouped by tune, so an even spread touches many
+    tunes rather than one region).
+    """
+    if max_pairs is None or max_pairs >= n_total:
+        return list(range(n_total))
+    if max_pairs < 1:
+        raise ValueError("max_pairs must be >= 1")
+    return [int(i * n_total / max_pairs) for i in range(max_pairs)]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -68,6 +104,7 @@ def main(argv: list[str] | None = None) -> int:
 
     nlls: dict[str, dict[str, float | int]] = {}
     pair_counts: dict[str, int] = {}
+    scored_pairs: dict[str, dict[str, object]] = {}
     for split in SPLITS:
         loaded = read_dataset(dataset / split)
         if tokenizer_config_to_dict(loaded.config) != tokenizer_config_to_dict(
@@ -81,10 +118,17 @@ def main(argv: list[str] | None = None) -> int:
         if split == "train":
             # Train pairs are not scored; the model needs no selection.
             continue
-        result = scorer.nll(loaded.sequences)
+        indices = evenly_spaced_indices(len(loaded.sequences), args.max_pairs)
+        sequences = [loaded.sequences[i] for i in indices]
+        result = scorer.nll(sequences)
         nlls[split] = {
             "nll_per_token": result.nll_per_token,
             "num_tokens": result.num_tokens,
+        }
+        scored_pairs[split] = {
+            "pairs_scored": len(indices),
+            "pairs_total": len(loaded.sequences),
+            "selected_indices": indices,
         }
 
     report = {
@@ -92,7 +136,9 @@ def main(argv: list[str] | None = None) -> int:
         "dataset": str(dataset),
         "vocab_size": len(scorer.vocab),
         "max_seq_len": scorer.max_seq_len,
+        "max_pairs": args.max_pairs,
         "pairs": pair_counts,
+        "scored_pairs": scored_pairs,
         "model": {"nll_per_token": nlls},
     }
 

@@ -150,6 +150,20 @@ def test_token_nlls_align_with_the_accompaniment_indices(scorer, splits):
     )
 
 
+def test_batched_token_nlls_match_the_per_position_reference(scorer, splits):
+    # The batched path must reproduce the one-window-per-position reference
+    # (token_nll_at) for every scored token, including the long-sequence windows.
+    for split in ("validation", "test"):
+        for ids in splits[split]:
+            indices = scorer.accompaniment_indices(ids)
+            assert any(pos > scorer.max_seq_len for pos in indices)
+            batched = scorer.token_nlls(ids)
+            reference = [scorer.token_nll_at(ids, pos) for pos in indices]
+            assert len(batched) == len(reference)
+            for got, want in zip(batched, reference, strict=True):
+                assert math.isclose(got, want, rel_tol=1e-6, abs_tol=1e-6)
+
+
 # -- causality --------------------------------------------------------------
 
 
