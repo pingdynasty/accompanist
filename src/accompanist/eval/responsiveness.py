@@ -61,6 +61,7 @@ from .theory import Key
 __all__ = [
     "RESPONSIVENESS_STIMULI",
     "max_reaction_lag_beats",
+    "change_point",
     "control_performer",
     "reaction_lag",
     "responsiveness",
@@ -81,8 +82,12 @@ def max_reaction_lag_beats(config: TokenizerConfig) -> float:
     return float(config.beats_per_bar)
 
 
-def _change_point(name: str, notes: Sequence[Note], config: TokenizerConfig) -> float:
-    """The beat at which the performer's behaviour changes, per stimulus."""
+def change_point(name: str, notes: Sequence[Note], config: TokenizerConfig) -> float:
+    """The beat at which the performer's behaviour changes, per stimulus.
+
+    Shared by the M1 responsiveness metric and the M2 per-part band
+    responsiveness so both locate a stimulus's change point the same way.
+    """
     rule = RESPONSIVENESS_STIMULI[name]
     if rule == "after_opening_bar":
         return float(config.beats_per_bar)
@@ -90,6 +95,10 @@ def _change_point(name: str, notes: Sequence[Note], config: TokenizerConfig) -> 
         last = max((n.start for n in notes), default=0.0)
         return float(math.floor(last) + 1)
     raise ValueError(f"unknown change rule {rule!r} for stimulus {name!r}")
+
+
+# Kept as the former private name for in-module callers.
+_change_point = change_point
 
 
 def _accompaniment_span(notes: Sequence[Note], config: TokenizerConfig) -> float:

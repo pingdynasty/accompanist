@@ -15,14 +15,17 @@ format:
 	ruff format .
 	ruff check --fix .
 
-# Validation-gate smoke evaluation: the evaluation suite on a tiny fixture
-# checkpoint. Must finish in under two minutes on CPU, with no GPU, no MIDI
-# hardware and no network. Placeholder until DEL6 lands.
+# Validation-gate smoke evaluation: the M1 (DEL6) and M2 (DEL5) evaluation suites
+# on the tiny fixture checkpoints. Must finish in under two minutes on CPU, with
+# no GPU, no MIDI hardware and no network: it writes to a temp dir.
 eval-smoke:
 	python scripts/eval_smoke.py
 
-# Full evaluation of a checkpoint, writing a report (DEL6). Not yet implemented.
-# Example: make eval ARGS="--checkpoint $$RUNS_DIR/<run-id>/ckpt.pt"
+# Full evaluation of a checkpoint, writing a report. M1 (DEL6) by default; add
+# --m2 for a multi-part M2 band checkpoint (DEL5: form/chord-position, per-part
+# harmonic+groove, band responsiveness).
+# Example (M1): make eval ARGS="--checkpoint $$RUNS_DIR/<run-id>/ckpt.pt"
+# Example (M2): make eval ARGS="--m2 --checkpoint $$RUNS_DIR/<run-id> --choruses 100"
 eval:
 	python scripts/eval.py $(ARGS)
 

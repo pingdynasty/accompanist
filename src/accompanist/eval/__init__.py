@@ -9,7 +9,31 @@ responsiveness) plug in later through :func:`accompanist.eval.metrics.model_free
 sibling entry point without reshaping the suite.
 """
 
+from .band import (
+    BAND_STUB_FORMAT,
+    DEFAULT_PART_NAMES,
+    BandAccompanist,
+    BandCheckpoint,
+    M2StubBand,
+    load_band_checkpoint,
+    save_band_stub_checkpoint,
+)
 from .baseline_adapter import BaselineAccompanist
+from .m2 import (
+    DEL5_RHYTHM_SOURCES,
+    HARMONIC_PARTS,
+    PART_REFERENCE_KINDS,
+    ExpectedChart,
+    FormResult,
+    M2EvaluationResult,
+    PartStat,
+    band_responsiveness,
+    evaluate_m2_checkpoint,
+    form_chord_position_error,
+    per_part_statistics,
+    render_m2_report,
+    standard_chart_expectations,
+)
 from .metrics import (
     MetricResult,
     chord_tone_rate,
@@ -33,6 +57,8 @@ from .reference import (
 )
 from .responsiveness import (
     RESPONSIVENESS_STIMULI,
+    change_point,
+    control_performer,
     max_reaction_lag_beats,
     reaction_lag,
     responsiveness,
@@ -66,5 +92,27 @@ __all__ = [
     "max_reaction_lag_beats",
     "reaction_lag",
     "responsiveness",
+    "change_point",
+    "control_performer",
     "BaselineAccompanist",
+    "BAND_STUB_FORMAT",
+    "DEFAULT_PART_NAMES",
+    "BandAccompanist",
+    "BandCheckpoint",
+    "M2StubBand",
+    "load_band_checkpoint",
+    "save_band_stub_checkpoint",
+    "DEL5_RHYTHM_SOURCES",
+    "HARMONIC_PARTS",
+    "PART_REFERENCE_KINDS",
+    "ExpectedChart",
+    "FormResult",
+    "M2EvaluationResult",
+    "PartStat",
+    "band_responsiveness",
+    "evaluate_m2_checkpoint",
+    "form_chord_position_error",
+    "per_part_statistics",
+    "render_m2_report",
+    "standard_chart_expectations",
 ]

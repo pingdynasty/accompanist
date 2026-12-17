@@ -1,8 +1,13 @@
-"""Evaluate a checkpoint and write a report (DEL6).
+"""Evaluate a checkpoint and write a report (DEL6 M1, DEL5 M2).
 
-Runs the model-free evaluation suite on a checkpoint over the scripted
-performances and writes ``report.md`` and ``metrics.json``, comparing the run
-with a baseline (if supplied) and with previous runs from the history index.
+By default this runs the M1 model-free evaluation suite (DEL6) on a checkpoint
+over the scripted performances and writes ``report.md`` and ``metrics.json``,
+comparing the run with a baseline (if supplied) and with previous runs.
+
+With ``--m2`` it runs the M2 (DEL5) evaluation on a multi-part band checkpoint
+and writes the three-group report: form/chord-position error over the standard
+charts, per-part harmonic agreement and groove against the real rhythm-section
+reference ranges, and band responsiveness over the DEL6 stimuli.
 
 Run outputs that are not fixtures go under ``$RUNS_DIR/eval/`` and are never
 committed. Pass ``--out`` to write elsewhere (the smoke test uses a temp dir).
@@ -17,7 +22,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from accompanist.eval import evaluate_checkpoint  # noqa: E402
+from accompanist.eval import evaluate_checkpoint, evaluate_m2_checkpoint  # noqa: E402
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -31,7 +36,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--history",
         help="run history index file (default: <out>/history.jsonl)",
     )
-    parser.add_argument("--baseline", help="baseline file of reference values/ranges")
+    parser.add_argument("--baseline", help="baseline file of reference values/ranges (M1 only)")
     parser.add_argument(
         "--context-window",
         type=int,
@@ -41,8 +46,32 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "the training window (seq_len) because the model learned absolute "
             "positions only over 0..seq_len (default: the seq_len recorded in the "
             "checkpoint, else max_seq_len). The documented m1-duet checkpoint "
-            "predates that record and must be evaluated with --context-window 256."
+            "predates that record and must be evaluated with --context-window 256. "
+            "(M1 only.)"
         ),
+    )
+    parser.add_argument(
+        "--m2",
+        action="store_true",
+        help="evaluate a multi-part M2 band checkpoint (DEL5) instead of M1.",
+    )
+    parser.add_argument(
+        "--choruses",
+        type=int,
+        default=100,
+        help="M2: choruses of each progression type to score (DEL5 target: 100).",
+    )
+    parser.add_argument(
+        "--charts",
+        help="M2: comma-separated progression types (default: all standard charts).",
+    )
+    parser.add_argument(
+        "--keys",
+        help="M2: comma-separated key pitch classes 0..11 (default: all 12).",
+    )
+    parser.add_argument(
+        "--reference",
+        help="M2: reference stats file (default: the committed reference).",
     )
     return parser.parse_args(argv)
 
@@ -58,10 +87,41 @@ def _resolve_out(out: str | None) -> Path:
     return Path(runs_dir) / "eval"
 
 
+def _int_list(text: str | None) -> list[int] | None:
+    if not text:
+        return None
+    return [int(x) for x in text.split(",") if x.strip() != ""]
+
+
+def _str_list(text: str | None) -> list[str] | None:
+    if not text:
+        return None
+    return [x.strip() for x in text.split(",") if x.strip() != ""]
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     out_root = _resolve_out(args.out)
     history = Path(args.history) if args.history else out_root / "history.jsonl"
+
+    if args.m2:
+        result = evaluate_m2_checkpoint(
+            checkpoint_path=args.checkpoint,
+            out_dir=out_root,
+            history_path=history,
+            chart_names=_str_list(args.charts),
+            key_pcs=_int_list(args.keys),
+            choruses=args.choruses,
+            reference_path=args.reference,
+        )
+        print(f"eval (M2): wrote {result.report_path}")
+        print(f"  form.chord_position_error_rate: {_fmt(result.form.chord_position_error_rate)}")
+        print(f"  form.chord_tone_agreement: {_fmt(result.form.chord_tone_agreement)}")
+        rf = result.responsiveness.get("responded_fraction")
+        print(f"  responsiveness.responded_fraction: {_fmt(rf)}")
+        for part in sorted(result.parts):
+            print(f"  part {part}: {sorted(result.parts[part].metrics)}")
+        return 0
 
     result = evaluate_checkpoint(
         checkpoint_path=args.checkpoint,
@@ -76,6 +136,10 @@ def main(argv: list[str] | None = None) -> int:
         value = "n/a" if not res.applicable or res.value is None else f"{res.value:.4f}"
         print(f"  {name}: {value}")
     return 0
+
+
+def _fmt(value: float | None) -> str:
+    return "n/a" if value is None else f"{value:.4f}"
 
 
 if __name__ == "__main__":
