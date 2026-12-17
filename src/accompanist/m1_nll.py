@@ -1,0 +1,207 @@
+"""Score a trained M1 model's NLL per accompaniment token (DEL4 M1 evaluation).
+
+A trained M1 model is a next-token language model over the flat multi-voice id
+stream of a duet pair. Its DEL4 quality number is negative log-likelihood (NLL)
+per token on the accompaniment it predicts, reported so it is directly comparable
+with the two probabilistic baselines in :mod:`accompanist.nll_baselines`.
+
+What is scored
+--------------
+A duet pair is one id sequence with the performer on
+:data:`~accompanist.duet.PERFORMER_VOICE` and the accompaniment on
+:data:`~accompanist.duet.ACCOMPANIMENT_VOICE`, the performer preceding the
+accompaniment at every grid tick. The model is scored on exactly the tokens the
+baselines score: every accompaniment-voice token, found by
+:func:`accompaniment_token_indices`, which walks the sequence with the same voice
+and event bookkeeping as :func:`accompanist.nll_baselines.accompaniment_tokens`
+and returns the flat index of each accompaniment token. The flat index is what a
+next-token model needs: the token at flat index ``pos`` is the target predicted by
+the model's logits at position ``pos - 1`` (the position whose *next* token is the
+accompaniment token). The structural scaffold (``BAR``, ``POSITION``, ``VOICE``)
+and the performer voice are not scored, matching the baselines.
+
+How the model number is comparable
+----------------------------------
+The model's logits at ``pos - 1`` condition, causally, on every token before the
+accompaniment token: the bar/position scaffold, the performer's event at the same
+tick (which precedes the accompaniment at that tick), and the earlier
+accompaniment. So the model is conditioned on the performer just as the baselines
+are, and NLL is ``-log_softmax(logits)[target]`` in nats, the same units as the
+baselines' ``-log p`` and the model's training cross-entropy. The scored token set
+is identical to the baselines' by construction, cross-checked in the tests against
+:func:`accompanist.nll_baselines.accompaniment_tokens`.
+
+Context window
+--------------
+The model has a bounded context (``max_seq_len``). A position is scored from the
+``max_seq_len`` tokens ending just before it, never more, so no scored position
+sees beyond the model's context. When a sequence fits in the context the whole
+sequence is run once and the per-position logits are read off directly; the causal
+attention guarantees a position's logits depend only on earlier tokens, so a
+position's NLL never depends on later tokens either way.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+from .duet import ACCOMPANIMENT_VOICE
+from .eval.model import TrainedAccompanist, load_checkpoint
+from .tokenizer import TokenizerConfig, TokenType, Vocabulary
+
+__all__ = [
+    "accompaniment_token_indices",
+    "SplitNLL",
+    "M1NLLScorer",
+]
+
+
+def accompaniment_token_indices(
+    ids: Sequence[int],
+    vocab: Vocabulary,
+    *,
+    accompaniment_voice: int = ACCOMPANIMENT_VOICE,
+) -> list[int]:
+    """Flat indices of the accompaniment-voice tokens in a duet sequence.
+
+    The sequence is walked once with the same voice/event stepping as
+    :func:`accompanist.nll_baselines.accompaniment_tokens`: on a ``VOICE`` token
+    the following event is read (four ids for a note onset: kind, pitch, velocity,
+    microtiming; one id otherwise), and when the voice is the accompaniment every
+    id of that event is recorded. The returned indices therefore line up exactly,
+    in order, with the tokens that function scores, so the model is scored on the
+    same tokens as the baselines (asserted in the tests).
+    """
+    out: list[int] = []
+    i = 0
+    n = len(ids)
+    while i < n:
+        tok = vocab.token_of(ids[i])
+        if tok.type is TokenType.VOICE:
+            voice = tok.value
+            i += 1
+            if i >= n:
+                break
+            ev = vocab.token_of(ids[i])
+            event_len = 4 if ev.type is TokenType.NOTE else 1
+            if voice == accompaniment_voice:
+                out.extend(range(i, i + event_len))
+            i += event_len
+        else:
+            i += 1
+    return out
+
+
+@dataclass(frozen=True)
+class SplitNLL:
+    """NLL per accompaniment token over a split, with the token count scored."""
+
+    nll_per_token: float
+    num_tokens: int
+
+
+class M1NLLScorer:
+    """Scores a trained causal model's NLL per accompaniment token.
+
+    Wraps the loaded network and the vocabulary its ids are drawn from. Build one
+    from a trained checkpoint with :meth:`from_checkpoint`; the checkpoint must be
+    a trained model (:class:`accompanist.eval.model.TrainedAccompanist`), the
+    format the training runner writes.
+    """
+
+    def __init__(
+        self,
+        net,
+        vocab: Vocabulary,
+        *,
+        max_seq_len: int,
+        config: TokenizerConfig | None = None,
+        accompaniment_voice: int = ACCOMPANIMENT_VOICE,
+    ) -> None:
+        if max_seq_len < 1:
+            raise ValueError("max_seq_len must be >= 1")
+        self.net = net
+        self.vocab = vocab
+        self.max_seq_len = max_seq_len
+        self.config = config
+        self.accompaniment_voice = accompaniment_voice
+        net.eval()
+
+    @classmethod
+    def from_checkpoint(cls, path: str | Path) -> M1NLLScorer:
+        """Load a trained-format checkpoint and wrap its model for scoring."""
+        checkpoint = load_checkpoint(path)
+        model = checkpoint.model
+        if not isinstance(model, TrainedAccompanist):
+            raise ValueError(
+                f"checkpoint at {path} is not a trained M1 model; NLL scoring needs "
+                "a trained-format checkpoint"
+            )
+        vocab = Vocabulary(checkpoint.config)
+        if len(vocab) != model.net.config.vocab_size:
+            raise ValueError(
+                "checkpoint tokenizer vocabulary does not match the model vocab size"
+            )
+        return cls(
+            model.net,
+            vocab,
+            max_seq_len=model.max_seq_len,
+            config=checkpoint.config,
+        )
+
+    def accompaniment_indices(self, ids: Sequence[int]) -> list[int]:
+        """Flat indices of the accompaniment tokens scored in ``ids``."""
+        return accompaniment_token_indices(
+            ids, self.vocab, accompaniment_voice=self.accompaniment_voice
+        )
+
+    def target_logprobs_at(self, ids: Sequence[int], pos: int) -> list[float]:
+        """Full-vocabulary log-softmax distribution predicting the token at ``pos``.
+
+        The context is the up-to-``max_seq_len`` tokens ending at ``pos - 1``; the
+        returned vector is ``log_softmax`` over the whole vocabulary, so its
+        exponential sums to one. ``-result[ids[pos]]`` is the token's NLL.
+        """
+        import torch
+
+        if not 1 <= pos < len(ids):
+            raise IndexError("pos must be a scorable position in range(1, len(ids))")
+        begin = max(0, pos - self.max_seq_len)
+        window = [int(t) for t in ids[begin:pos]]
+        with torch.no_grad():
+            logits = self.net(torch.tensor([window], dtype=torch.long))[0, -1, :]
+            logp = torch.log_softmax(logits.double(), dim=-1)
+        return logp.tolist()
+
+    def token_nll_at(self, ids: Sequence[int], pos: int) -> float:
+        """NLL in nats of the token at flat index ``pos`` given its causal context."""
+        return -self.target_logprobs_at(ids, pos)[int(ids[pos])]
+
+    def token_nlls(self, ids: Sequence[int]) -> list[float]:
+        """Per-token NLL for every accompaniment token in ``ids``, in index order."""
+        import torch
+
+        indices = self.accompaniment_indices(ids)
+        if not indices:
+            return []
+        length = len(ids)
+        if length <= self.max_seq_len:
+            with torch.no_grad():
+                logits = self.net(torch.tensor([[int(t) for t in ids]], dtype=torch.long))[0]
+                logp = torch.log_softmax(logits.double(), dim=-1)
+            return [-float(logp[pos - 1, int(ids[pos])]) for pos in indices]
+        return [self.token_nll_at(ids, pos) for pos in indices]
+
+    def nll(self, pairs: Sequence[Sequence[int]]) -> SplitNLL:
+        """NLL per accompaniment token over ``pairs`` (one duet sequence each)."""
+        total = 0.0
+        count = 0
+        for ids in pairs:
+            for value in self.token_nlls(ids):
+                total += value
+                count += 1
+        if count == 0:
+            raise ValueError("no accompaniment tokens to score")
+        return SplitNLL(total / count, count)
