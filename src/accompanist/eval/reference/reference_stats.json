@@ -1,0 +1,121 @@
+{
+  "default_baseline_source": "weimar",
+  "grid": {
+    "beats_per_bar": 4,
+    "steps_per_beat": 4
+  },
+  "schema": "accompanist-reference-stats/v1",
+  "sources": {
+    "groove": {
+      "kind": "drums",
+      "metrics": {
+        "mean_microtiming": {
+          "high": 0.022503,
+          "low": -0.038289,
+          "max": 0.088542,
+          "mean": -0.008324,
+          "min": -0.084135,
+          "n": 1138
+        },
+        "microtiming_spread": {
+          "high": 0.070934,
+          "low": 0.023978,
+          "max": 0.099578,
+          "mean": 0.046529,
+          "min": 0.0,
+          "n": 1138
+        },
+        "note_density": {
+          "high": 22.6975,
+          "low": 8.0,
+          "max": 32.493151,
+          "mean": 14.945414,
+          "min": 3.0,
+          "n": 1138
+        },
+        "offbeat_fraction": {
+          "high": 0.757576,
+          "low": 0.444444,
+          "max": 1.0,
+          "mean": 0.612922,
+          "min": 0.0,
+          "n": 1138
+        },
+        "swing_ratio": {
+          "high": 1.631808,
+          "low": 0.922175,
+          "max": 4.888889,
+          "mean": 1.126018,
+          "min": 0.5,
+          "n": 1094
+        }
+      },
+      "name": "Groove MIDI Dataset",
+      "sequence_count": 1138,
+      "time_signature": "4-4"
+    },
+    "weimar": {
+      "kind": "melodic",
+      "metrics": {
+        "chord_tone_rate": {
+          "high": 0.588865,
+          "low": 0.416658,
+          "max": 0.833333,
+          "mean": 0.507471,
+          "min": 0.222892,
+          "n": 437
+        },
+        "in_key_rate": {
+          "high": 0.861981,
+          "low": 0.644498,
+          "max": 1.0,
+          "mean": 0.758538,
+          "min": 0.257143,
+          "n": 428
+        },
+        "mean_microtiming": {
+          "high": 0.013545,
+          "low": -0.003787,
+          "max": 0.049637,
+          "mean": 0.003118,
+          "min": -0.011039,
+          "n": 456
+        },
+        "microtiming_spread": {
+          "high": 0.047458,
+          "low": 0.023358,
+          "max": 0.061037,
+          "mean": 0.034148,
+          "min": 0.011992,
+          "n": 456
+        },
+        "note_density": {
+          "high": 8.8,
+          "low": 4.122553,
+          "max": 12.393939,
+          "mean": 6.062184,
+          "min": 2.575758,
+          "n": 456
+        },
+        "offbeat_fraction": {
+          "high": 0.750211,
+          "low": 0.546823,
+          "max": 0.833333,
+          "mean": 0.648763,
+          "min": 0.420732,
+          "n": 456
+        },
+        "swing_ratio": {
+          "high": 1.402621,
+          "low": 1.090725,
+          "max": 1.774802,
+          "mean": 1.226047,
+          "min": 0.948837,
+          "n": 456
+        }
+      },
+      "name": "Weimar Jazz Database (WJazzD)",
+      "sequence_count": 456
+    }
+  }
+}

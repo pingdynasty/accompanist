@@ -16,6 +16,7 @@ from accompanist.tokenizer import Note, Tokenizer
 
 from .metrics import MetricResult, constant_chart, model_free_metrics
 from .model import Checkpoint, load_checkpoint
+from .reference import load_reference, reference_baseline
 from .report import RunRecord, load_baseline, write_outputs
 from .scripted import scripted_performances
 from .sequences import OnsetEvent, iter_onsets
@@ -68,7 +69,11 @@ def evaluate_checkpoint(
         metrics={name: res.value for name, res in results.items()},
         details={"onsets": len(onsets), "performances": n_performances},
     )
-    baseline = load_baseline(baseline_path)
+    baseline = (
+        load_baseline(baseline_path)
+        if baseline_path is not None
+        else reference_baseline(load_reference())
+    )
     report_path = write_outputs(
         Path(out_dir) / run_id, record, results, baseline, history_path
     )
