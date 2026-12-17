@@ -1,0 +1,63 @@
+{
+  "format": "accompanist-idseq-v1",
+  "part_names": [
+    "performer",
+    "bass",
+    "piano",
+    "drums",
+    "melodic"
+  ],
+  "splits": {
+    "train": {
+      "pairs": 21,
+      "synthetic_pairs": 21,
+      "real_pairs": 0,
+      "tunes": 7,
+      "tokens": 21336,
+      "by_source": {
+        "mma": 21
+      },
+      "by_stage": {
+        "a": 21
+      }
+    },
+    "validation": {
+      "pairs": 0,
+      "synthetic_pairs": 0,
+      "real_pairs": 0,
+      "tunes": 0,
+      "tokens": 0,
+      "by_source": {},
+      "by_stage": {}
+    },
+    "test": {
+      "pairs": 3,
+      "synthetic_pairs": 3,
+      "real_pairs": 0,
+      "tunes": 1,
+      "tokens": 3048,
+      "by_source": {
+        "mma": 3
+      },
+      "by_stage": {
+        "a": 3
+      }
+    }
+  },
+  "totals": {
+    "pairs": 24,
+    "synthetic_pairs": 24,
+    "real_pairs": 0,
+    "tokens": 24384
+  },
+  "by_stage_source_split": {
+    "a": {
+      "mma": {
+        "train": 21,
+        "validation": 0,
+        "test": 3
+      }
+    }
+  },
+  "holdout_groups": []
+}

@@ -22,6 +22,21 @@ note.
   tests so they need no `$DATA_DIR`, GPU or network. Regenerate it with
   `python tests/fixtures/make_m1_dataset_fixture.py`.
 
+## M2 band training fixture
+
+- `m2_trainer/` — a tiny split band dataset in the format
+  `accompanist.duet.write_band_dataset` emits (`train/`, `validation/`, `test/`,
+  each `accompanist-idseq-v1` with `meta.json`, `sequences.jsonl` and a
+  `records.jsonl` sidecar, plus a top-level `summary.json`). It is built fully
+  offline (no MMA, no network) from eight small synthetic four-bar band scores
+  (performer + bass + piano + drums, with per-beat `CHORD` and per-bar `CHORUS`),
+  each at three transpositions. Its `meta.json` carries the band tokenizer config
+  including `part_names`, so the M2 trainer sizes the vocabulary (317 tokens) over
+  the `PART`/`CHORD`/`CHORUS` tokens. The M2 smoke config (`configs/m2_smoke.toml`)
+  and the M2 trainer tests point at the `train` split so they need no `$DATA_DIR`,
+  GPU or network. Regenerate it with
+  `python tests/fixtures/make_m2_trainer_fixture.py`.
+
 ## MMA backing fixture
 
 - `mma_backing_sample.mid` — a two-bar `C7 | F7` Swing backing pre-rendered with
