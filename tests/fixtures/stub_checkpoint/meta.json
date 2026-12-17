@@ -1,0 +1,14 @@
+{
+  "format": "accompanist-stub-v1",
+  "tokenizer": {
+    "steps_per_beat": 4,
+    "beats_per_bar": 4,
+    "num_voices": 4
+  },
+  "key": {
+    "tonic": 0,
+    "mode": "major"
+  },
+  "swing_offset": 0.08,
+  "chord": "C"
+}
