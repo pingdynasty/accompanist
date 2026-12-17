@@ -1,0 +1,26 @@
+# M1 training config: a longer MPS run for the small causal model (DEL4). Same
+# architecture as the smoke config (~3.3M parameters, inside the 2-10M target);
+# it points at the full dataset and runs for as many 10-minute checkpoint windows
+# as the task's --max-minutes allows, resuming across cycles with --resume.
+#
+# Build the dataset first (all FiloBass tracks plus the Weimar solos):
+#   python scripts/build_m1_dataset.py --out "$RUNS_DIR/m1_dataset"
+model = "m1"
+steps = 2000000
+seed = 0
+
+# Trainer extras (see accompanist.training.trainer.M1Trainer).
+dataset = "$RUNS_DIR/m1_dataset"
+device = "mps"
+d_model = 256
+n_layers = 4
+n_heads = 4
+d_ff = 1024
+max_seq_len = 512
+seq_len = 256
+batch_size = 32
+lr = 3e-4
+weight_decay = 0.01
+grad_clip = 1.0
+eval_key_tonic = 0
+eval_key_mode = "major"

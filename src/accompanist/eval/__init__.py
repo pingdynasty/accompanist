@@ -16,7 +16,13 @@ from .metrics import (
     in_key_rate,
     model_free_metrics,
 )
-from .model import Checkpoint, StubAccompanist, load_checkpoint, save_stub_checkpoint
+from .model import (
+    Checkpoint,
+    StubAccompanist,
+    TrainedAccompanist,
+    load_checkpoint,
+    save_stub_checkpoint,
+)
 from .reference import (
     DEFAULT_REFERENCE_PATH,
     load_reference,
@@ -39,6 +45,7 @@ __all__ = [
     "Key",
     "Checkpoint",
     "StubAccompanist",
+    "TrainedAccompanist",
     "load_checkpoint",
     "save_stub_checkpoint",
     "EvaluationResult",

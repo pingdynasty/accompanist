@@ -14,6 +14,14 @@ note.
   and drives the stub accompanist, so `make eval-smoke` exercises the real metric
   code end to end without a trained model, GPU, MIDI or network.
 
+## M1 training fixture
+
+- `m1_dataset/` — a tiny tokenized-id-sequence dataset (`accompanist.dataset`,
+  format `accompanist-idseq-v1`): a `meta.json` and a `sequences.jsonl` of four
+  note-dense two-bar lines on the default grid, used by the M1 trainer and eval
+  tests so they need no `$DATA_DIR`, GPU or network. Regenerate it with
+  `python tests/fixtures/make_m1_dataset_fixture.py`.
+
 ## groove/
 
 A miniature stand-in for the Groove MIDI Dataset, used by the loader tests so

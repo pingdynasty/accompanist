@@ -12,6 +12,8 @@ checkpoint / resume loop can be exercised end to end.
 from __future__ import annotations
 
 import json
+import os
+import random
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -19,7 +21,11 @@ from typing import Protocol
 
 from .config import TrainConfig
 
-__all__ = ["Trainer", "register", "build_trainer", "DummyTrainer"]
+__all__ = ["Trainer", "register", "build_trainer", "DummyTrainer", "M1Trainer", "TRAINED_FORMAT"]
+
+# The on-disk format of a trained-model checkpoint, shared with the evaluation
+# checkpoint loader so ``make eval`` can read what the trainer saves.
+TRAINED_FORMAT = "accompanist-model-v1"
 
 
 class Trainer(Protocol):
@@ -105,3 +111,209 @@ class DummyTrainer:
         self.step_index = int(data["step"])
         self._x = float(data["x"])
         self._loss = float(data["loss"])
+
+
+def _resolve_device(requested: str | None) -> str:
+    """Pick the training device, defaulting to CPU.
+
+    ``requested`` comes from the config (``device``) or the environment
+    (``ACCOMPANIST_DEVICE``); anything falsy means CPU. MPS is used only when it
+    was asked for and is actually available, so tests and gates (which never ask)
+    always run on CPU; an unavailable request falls back to CPU with a note.
+    """
+    import torch
+
+    choice = (requested or os.environ.get("ACCOMPANIST_DEVICE") or "cpu").lower()
+    if choice == "cpu":
+        return "cpu"
+    if choice == "mps":
+        if torch.backends.mps.is_available():
+            return "mps"
+        print("m1 trainer: MPS requested but unavailable; falling back to CPU")
+        return "cpu"
+    if choice == "cuda":
+        if torch.cuda.is_available():
+            return "cuda"
+        print("m1 trainer: CUDA requested but unavailable; falling back to CPU")
+        return "cpu"
+    raise ValueError(f"unknown device {choice!r}; use 'cpu', 'mps' or 'cuda'")
+
+
+@register("m1")
+class M1Trainer:
+    """Trains the small causal model on a tokenized-id-sequence dataset.
+
+    The dataset is a directory in :data:`accompanist.dataset.DATASET_FORMAT`; its
+    path comes from ``TrainConfig.extra["dataset"]`` and is expanded for
+    environment variables and ``~`` (so a config may write
+    ``dataset = "$RUNS_DIR/m1_dataset"``). The dataset's own tokenizer config
+    fixes the vocabulary, which sizes the model, so the grid and vocabulary are
+    never redefined here.
+
+    Recognised ``extra`` keys (all optional except ``dataset``):
+
+    - ``dataset`` (str, required): path to the dataset directory.
+    - ``device`` (str): ``"cpu"`` (default), ``"mps"`` or ``"cuda"``; also read
+      from ``$ACCOMPANIST_DEVICE``. Tests and gates leave it unset and run on CPU.
+    - ``seq_len`` (int): training window length in tokens (default 128).
+    - ``batch_size`` (int): sequences per step (default 16).
+    - ``lr`` (float): AdamW learning rate (default 3e-4).
+    - ``weight_decay`` (float): AdamW weight decay (default 0.01).
+    - ``grad_clip`` (float): max gradient norm, 0 to disable (default 1.0).
+    - ``d_model``, ``n_layers``, ``n_heads``, ``d_ff``, ``max_seq_len``,
+      ``dropout``: model dimensions (see :class:`accompanist.model.ModelConfig`).
+    - ``eval_key_tonic`` (int) / ``eval_key_mode`` (str): the key written into the
+      saved checkpoint's meta so ``make eval`` can build scripted performances
+      (default C major).
+
+    The checkpoint :meth:`save` writes is a single torch archive in
+    :data:`TRAINED_FORMAT`, holding the model dimensions, the dataset's tokenizer
+    config, the eval key, the model weights, the optimizer state and the RNG state.
+    The same file is both the runner's resumable checkpoint and the artifact
+    ``accompanist.eval.load_checkpoint`` reads.
+    """
+
+    def __init__(self, config: TrainConfig) -> None:
+        import torch
+
+        from accompanist.dataset import read_dataset, tokenizer_config_to_dict
+        from accompanist.model import ModelConfig, build_model, num_parameters
+        from accompanist.tokenizer import Token, TokenType, Vocabulary
+
+        extra = config.extra
+        dataset_path = extra.get("dataset")
+        if not dataset_path:
+            raise ValueError("m1 trainer requires extra key 'dataset' (a dataset directory)")
+        dataset_path = os.path.expanduser(os.path.expandvars(str(dataset_path)))
+        dataset = read_dataset(dataset_path)
+        if not dataset.sequences:
+            raise ValueError(f"dataset {dataset_path} has no sequences")
+
+        self._seed = int(config.seed)
+        self.total_steps = int(config.steps)
+        self.step_index = 0
+        self._seq_len = int(extra.get("seq_len", 128))
+        self._batch_size = int(extra.get("batch_size", 16))
+        self._grad_clip = float(extra.get("grad_clip", 1.0))
+
+        self._tokenizer_config = dataset.config
+        self._tokenizer_meta = tokenizer_config_to_dict(dataset.config)
+        vocab = Vocabulary(dataset.config)
+        vocab_size = len(vocab)
+        self._pad_id = vocab.id_of(Token(TokenType.PAD))
+        self._sequences = dataset.sequences
+
+        self._device = _resolve_device(extra.get("device"))
+
+        model_config = ModelConfig(
+            vocab_size=vocab_size,
+            d_model=int(extra.get("d_model", 256)),
+            n_layers=int(extra.get("n_layers", 4)),
+            n_heads=int(extra.get("n_heads", 4)),
+            d_ff=int(extra.get("d_ff", 1024)),
+            max_seq_len=int(extra.get("max_seq_len", 512)),
+            dropout=float(extra.get("dropout", 0.0)),
+        )
+        if self._seq_len + 1 > model_config.max_seq_len:
+            raise ValueError(
+                f"seq_len={self._seq_len} plus one exceeds max_seq_len="
+                f"{model_config.max_seq_len}"
+            )
+        self._model_config = model_config
+        self._model = build_model(model_config, seed=self._seed).to(self._device)
+        self._param_count = num_parameters(self._model)
+        self._optimizer = torch.optim.AdamW(
+            self._model.parameters(),
+            lr=float(extra.get("lr", 3e-4)),
+            weight_decay=float(extra.get("weight_decay", 0.01)),
+        )
+        self._loss = float("nan")
+        self._rng = random.Random(self._seed)
+        torch.manual_seed(self._seed)
+
+        self._eval_key = {
+            "tonic": int(extra.get("eval_key_tonic", 0)),
+            "mode": str(extra.get("eval_key_mode", "major")),
+        }
+
+    @property
+    def param_count(self) -> int:
+        return self._param_count
+
+    def _sample_batch(self):
+        import torch
+
+        window = self._seq_len + 1
+        rows: list[list[int]] = []
+        for _ in range(self._batch_size):
+            seq = self._sequences[self._rng.randrange(len(self._sequences))]
+            if len(seq) >= window:
+                start = self._rng.randint(0, len(seq) - window)
+                rows.append(list(seq[start : start + window]))
+            else:
+                rows.append(list(seq) + [self._pad_id] * (window - len(seq)))
+        return torch.tensor(rows, dtype=torch.long, device=self._device)
+
+    def train_step(self) -> float:
+        import torch
+
+        self._model.train()
+        ids = self._sample_batch()
+        logits = self._model(ids)
+        logits = logits[:, :-1, :].reshape(-1, self._model_config.vocab_size)
+        targets = ids[:, 1:].reshape(-1)
+        loss = torch.nn.functional.cross_entropy(
+            logits, targets, ignore_index=self._pad_id
+        )
+        self._optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        if self._grad_clip > 0:
+            torch.nn.utils.clip_grad_norm_(self._model.parameters(), self._grad_clip)
+        self._optimizer.step()
+        self.step_index += 1
+        self._loss = float(loss.detach().cpu())
+        return self._loss
+
+    def save(self, path: Path) -> None:
+        import torch
+
+        payload = {
+            "format": TRAINED_FORMAT,
+            "model": self._model_config.as_dict(),
+            "tokenizer": self._tokenizer_meta,
+            "key": self._eval_key,
+            "step": self.step_index,
+            "total_steps": self.total_steps,
+            "seed": self._seed,
+            "loss": self._loss,
+            "state_dict": self._model.state_dict(),
+            "optimizer": self._optimizer.state_dict(),
+            "torch_rng": torch.get_rng_state(),
+            "python_rng": self._rng.getstate(),
+        }
+        torch.save(payload, str(path))
+
+    def load(self, path: Path) -> None:
+        import torch
+
+        data = torch.load(str(path), map_location=self._device, weights_only=False)
+        self._model.load_state_dict(data["state_dict"])
+        self._optimizer.load_state_dict(data["optimizer"])
+        self.step_index = int(data["step"])
+        self._loss = float(data.get("loss", float("nan")))
+        torch_rng = data.get("torch_rng")
+        if torch_rng is not None:
+            torch.set_rng_state(torch_rng.to("cpu", dtype=torch.uint8))
+        python_rng = data.get("python_rng")
+        if python_rng is not None:
+            self._rng.setstate(_as_rng_state(python_rng))
+
+
+def _as_rng_state(state) -> tuple:
+    """Coerce a loaded ``random`` state back to the tuple ``setstate`` expects.
+
+    ``torch.save``/``load`` round-trips the inner tuple of ints as a list, which
+    ``random.Random.setstate`` rejects, so rebuild the exact nested shape.
+    """
+    version, internal, gauss = state
+    return (int(version), tuple(int(i) for i in internal), gauss)
