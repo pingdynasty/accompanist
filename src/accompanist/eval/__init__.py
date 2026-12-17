@@ -9,6 +9,7 @@ responsiveness) plug in later through :func:`accompanist.eval.metrics.model_free
 sibling entry point without reshaping the suite.
 """
 
+from .baseline_adapter import BaselineAccompanist
 from .metrics import (
     MetricResult,
     chord_tone_rate,
@@ -29,6 +30,12 @@ from .reference import (
     reference_baseline,
     source_statistics,
     summarize,
+)
+from .responsiveness import (
+    RESPONSIVENESS_STIMULI,
+    max_reaction_lag_beats,
+    reaction_lag,
+    responsiveness,
 )
 from .runner import EvaluationResult, evaluate_checkpoint
 from .sequences import OnsetEvent, iter_onsets
@@ -55,4 +62,9 @@ __all__ = [
     "reference_baseline",
     "source_statistics",
     "summarize",
+    "RESPONSIVENESS_STIMULI",
+    "max_reaction_lag_beats",
+    "reaction_lag",
+    "responsiveness",
+    "BaselineAccompanist",
 ]
