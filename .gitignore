@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+
+# Virtual environments (the project venv lives outside the repo)
+.venv/
+venv/
+
+# Local run outputs and scratch (checkpoints go to $RUNS_DIR, outside the repo)
+runs/
+*.pt
+*.ckpt
