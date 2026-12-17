@@ -11,6 +11,8 @@ from accompanist.splits import (
     SplitProportions,
     SplitRecord,
     assign_split,
+    normalize_tune_title,
+    record_group,
     split_records,
     summarize,
     tune_assignment,
@@ -158,6 +160,79 @@ def test_invalid_proportions_rejected():
 def test_assign_split_returns_valid_split():
     for i in range(50):
         assert assign_split("src", f"tune-{i}") in SPLITS
+
+
+def test_normalize_tune_title_canonicalises_for_matching():
+    # Case, accents, apostrophes, a leading article and a parenthetical trailer
+    # all fall away; the two spellings match.
+    assert normalize_tune_title("A Blossom Fell (Nat King Cole, 1955)") == "blossom fell"
+    assert normalize_tune_title("Blossom Fell") == "blossom fell"
+    assert normalize_tune_title("I've Got You Under My Skin") == "ive got you under my skin"
+    assert normalize_tune_title("Satin Doll") == normalize_tune_title("The Satin Doll")
+    assert normalize_tune_title("Me & You") == "me and you"
+    assert normalize_tune_title("   ") == ""
+
+
+def test_record_group_falls_back_to_source_local():
+    assert record_group("weimar", "autumn leaves") == "weimar:autumn leaves"
+    assert record_group("weimar", "autumn leaves", "tune:autumn leaves") == "tune:autumn leaves"
+
+
+def test_empty_split_group_keeps_historical_assignment():
+    # With no split_group, the split depends only on (source, tune_id), exactly
+    # as before this field existed.
+    for src in ("weimar", "groove"):
+        for i in range(25):
+            rec = SplitRecord(source=src, record_id=f"{src}/{i}", tune_id=f"t{i}")
+            assert assign_split(src, f"t{i}") == assign_split(
+                rec.source, rec.tune_id, split_group=rec.split_group
+            )
+
+
+def test_shared_split_group_keeps_a_tune_in_one_split_across_sources():
+    # The same standard in three sources shares a cross-source group, so it
+    # cannot straddle splits even though each source has its own tune_id.
+    records = []
+    for i in range(60):
+        group = f"tune:standard {i}"
+        for source in ("weimar", "jht", "mma_songs"):
+            records.append(
+                SplitRecord(
+                    source=source,
+                    record_id=f"{source}/{i}",
+                    tune_id=f"{source}-tune-{i}",
+                    split_group=group,
+                )
+            )
+    assignment = tune_assignment(records)
+    for i in range(60):
+        splits = {
+            assignment[(source, f"{source}-tune-{i}")]
+            for source in ("weimar", "jht", "mma_songs")
+        }
+        assert len(splits) == 1, f"standard {i} straddles splits {splits}"
+
+
+def test_summarize_counts_shared_tunes_per_source():
+    records = [
+        SplitRecord(
+            source=source,
+            record_id=f"{source}/{i}",
+            tune_id=f"{source}-{i}",
+            split_group=f"tune:s{i}",
+        )
+        for i in range(10)
+        for source in ("weimar", "mma_songs")
+    ]
+    summary = summarize(records)
+    # Each source still counts its own 10 tunes, even though the two sources
+    # share every tune and so share every split.
+    assert summary["sources"]["weimar"]["tunes"] == 10
+    assert summary["sources"]["mma_songs"]["tunes"] == 10
+    for i in range(10):
+        w = assign_split("weimar", f"weimar-{i}", split_group=f"tune:s{i}")
+        m = assign_split("mma_songs", f"mma_songs-{i}", split_group=f"tune:s{i}")
+        assert w == m
 
 
 def test_summarize_counts_by_source_form_key_and_licence():

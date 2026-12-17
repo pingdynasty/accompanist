@@ -87,3 +87,17 @@ in the corpus's own shape (`title`, `composers`, `year`, `meter`, `key`,
 - `Odd Test` — 4/4 with an off-meter beat (beat 5) that the loader clamps to the
   bar's last grid tick.
 
+## mma_songs/
+
+Two tiny, hand-written stand-ins for the MMA Songs archive (not real
+copyrighted songs), used by the chart loader tests so they need no `$DATA_DIR`.
+Each is an MMA `.mma` file in the archive's own shape:
+
+- `test-standard.mma` — 4/4, exercising a multi-chord bar with a `/` repeat,
+  `@beat` placement, the `&` → `b` flat rewrite, a muted `z!` beat, a
+  `Begin … End` solo block, a `\`-continued `Set` directive and leading
+  `+`/`-` octave and `>N` inversion voicing markers.
+- `test-waltz.mma` — 3/4 (a `Time` directive) with chords on beats 1, 2 and 3
+  and a `* 2` bar repeat.
+
+

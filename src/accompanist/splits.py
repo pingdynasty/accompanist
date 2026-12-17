@@ -3,25 +3,31 @@
 Every source yields per-item records that this module reduces to a common
 :class:`SplitRecord`: a stable ``tune_id`` naming the item's tune or group, the
 source it came from, and the descriptive fields the data report counts (musical
-key, form, licence). The split is **by tune**: all records sharing a
-``(source, tune_id)`` land in the same split, so no tune appears in two splits.
+key, form, licence). The split is **by tune**: all records sharing a grouping
+key land in the same split, so no tune appears in two splits.
 
-The assignment is a stable hash of ``(seed, source, tune_id)`` mapped to a
-fraction in ``[0, 1)`` and compared against the cumulative proportions. Hashing
-each tune independently makes the result deterministic across runs and stable as
-sources are added or removed: adding a new loader never reshuffles the tunes
-already placed. The proportions are approximate because the hash is uniform, not
-exact quotas, which keeps a tune's split independent of how many other tunes
-exist.
+A record's grouping key is its :attr:`SplitRecord.split_group` when set, else
+``"<source>:<tune_id>"`` (source-local). Chart/performance sources that name a
+real tune set ``split_group`` to a cross-source key -- ``"tune:<normalised
+title>"`` from :func:`normalize_tune_title` -- so the same standard that appears
+in several sources (the MMA Songs archive, the Weimar Jazz Database, the Jazz
+Harmony Treebank, FiloBass) lands in one split and never leaks across the
+train/validation/test boundary. Sources with no tune identity (Groove, grouped
+by drummer) leave ``split_group`` empty and stay source-local.
 
-Sources without a tune identity choose their own grouping unit (for Groove, the
-drummer: see :mod:`accompanist` build scripts), so the records they emit already
-carry a ``tune_id`` that keeps a group from straddling splits.
+The assignment is a stable hash of ``(seed, group)`` mapped to a fraction in
+``[0, 1)`` and compared against the cumulative proportions. Hashing each group
+independently makes the result deterministic across runs and stable as sources
+are added or removed: adding a new loader never reshuffles the tunes already
+placed. The proportions are approximate because the hash is uniform, not exact
+quotas, which keeps a tune's split independent of how many other tunes exist.
 """
 
 from __future__ import annotations
 
 import hashlib
+import re
+import unicodedata
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -33,6 +39,8 @@ __all__ = [
     "DEFAULT_PROPORTIONS",
     "SplitRecord",
     "assign_split",
+    "normalize_tune_title",
+    "record_group",
     "split_records",
     "tune_assignment",
     "summarize",
@@ -76,10 +84,13 @@ class SplitRecord:
 
     ``source`` names the dataset (``"weimar"``, ``"groove"``, ``"filobass"``);
     ``record_id`` uniquely identifies the item within the whole collection;
-    ``tune_id`` is the split-by-tune grouping key within the source (two records
-    with the same ``(source, tune_id)`` always share a split). ``key``, ``form``
-    and ``licence`` are descriptive fields for the report; each defaults to
-    ``"unknown"`` when the source does not supply it.
+    ``tune_id`` is the source-local grouping key (two records with the same
+    ``(source, tune_id)`` always share a split). ``split_group``, when set,
+    overrides the grouping with a cross-source key (see :func:`record_group`),
+    so the same tune in different sources shares a split; leave it empty for a
+    source-local group. ``key``, ``form`` and ``licence`` are descriptive fields
+    for the report; each defaults to ``"unknown"`` when the source does not
+    supply it.
     """
 
     source: str
@@ -88,12 +99,49 @@ class SplitRecord:
     key: str = _UNKNOWN
     form: str = _UNKNOWN
     licence: str = _UNKNOWN
+    split_group: str = ""
     extra: Mapping[str, str] = field(default_factory=dict)
 
 
-def _fraction(source: str, tune_id: str, seed: int) -> float:
-    """A stable fraction in ``[0, 1)`` for a tune, from a seeded SHA-256 hash."""
-    digest = hashlib.sha256(f"{seed}:{source}:{tune_id}".encode()).hexdigest()
+_APOSTROPHE = re.compile(r"['\u2019\u02bc]")
+_PARENS = re.compile(r"\(.*?\)")
+_NON_ALNUM = re.compile(r"[^a-z0-9]+")
+_LEADING_ARTICLE = re.compile(r"^(?:the|a|an) ")
+
+
+def normalize_tune_title(title: str) -> str:
+    """A canonical form of a tune title for cross-source matching.
+
+    Folds case and accents, drops apostrophes and parenthetical trailers (an
+    MMA Songs file often tags the artist and year), turns ``&`` into ``and``,
+    reduces every other run of non-alphanumerics to a single space and drops a
+    leading article. ``"A Blossom Fell (Nat King Cole, 1955)"`` and
+    ``"Blossom Fell"`` both normalise to ``"blossom fell"``.
+    """
+    text = unicodedata.normalize("NFKD", title)
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    text = text.casefold()
+    text = _APOSTROPHE.sub("", text)
+    text = text.replace("&", " and ")
+    text = _PARENS.sub(" ", text)
+    text = _NON_ALNUM.sub(" ", text).strip()
+    text = _LEADING_ARTICLE.sub("", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def record_group(source: str, tune_id: str, split_group: str = "") -> str:
+    """The grouping key for a record: ``split_group`` if set, else source-local.
+
+    A set ``split_group`` (for example ``"tune:autumn leaves"``) groups the same
+    tune across sources into one split; otherwise the key is
+    ``"<source>:<tune_id>"``, which keeps grouping within a single source.
+    """
+    return split_group or f"{source}:{tune_id}"
+
+
+def _fraction(group: str, seed: int) -> float:
+    """A stable fraction in ``[0, 1)`` for a group, from a seeded SHA-256 hash."""
+    digest = hashlib.sha256(f"{seed}:{group}".encode()).hexdigest()
     return int(digest[:16], 16) / float(1 << 64)
 
 
@@ -101,15 +149,18 @@ def assign_split(
     source: str,
     tune_id: str,
     *,
+    split_group: str = "",
     seed: int = DEFAULT_SEED,
     proportions: SplitProportions = DEFAULT_PROPORTIONS,
 ) -> str:
-    """Return the split (``"train"``/``"validation"``/``"test"``) for a tune.
+    """Return the split (``"train"``/``"validation"``/``"test"``) for a record.
 
-    Depends only on ``(seed, source, tune_id)`` and the proportions, so every
-    record of the same tune maps to the same split and re-running is stable.
+    Depends only on ``(seed, group)`` -- where the group is :func:`record_group`
+    of the arguments -- and the proportions, so every record of the same group
+    maps to the same split and re-running is stable. With no ``split_group`` the
+    group is ``"<source>:<tune_id>"``, the historical behaviour.
     """
-    frac = _fraction(source, tune_id, seed)
+    frac = _fraction(record_group(source, tune_id, split_group), seed)
     train_hi, val_hi = proportions.cumulative()
     if frac < train_hi:
         return "train"
@@ -124,13 +175,21 @@ def tune_assignment(
     seed: int = DEFAULT_SEED,
     proportions: SplitProportions = DEFAULT_PROPORTIONS,
 ) -> dict[tuple[str, str], str]:
-    """Map each distinct ``(source, tune_id)`` to its split."""
+    """Map each distinct ``(source, tune_id)`` to its split.
+
+    Two records that share a cross-source ``split_group`` map to the same split
+    even though they appear under different ``(source, tune_id)`` keys.
+    """
     assignment: dict[tuple[str, str], str] = {}
     for rec in records:
         tune = (rec.source, rec.tune_id)
         if tune not in assignment:
             assignment[tune] = assign_split(
-                rec.source, rec.tune_id, seed=seed, proportions=proportions
+                rec.source,
+                rec.tune_id,
+                split_group=rec.split_group,
+                seed=seed,
+                proportions=proportions,
             )
     return assignment
 

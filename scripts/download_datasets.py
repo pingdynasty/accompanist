@@ -25,6 +25,7 @@ import json
 import os
 import shutil
 import sys
+import tarfile
 import urllib.error
 import zipfile
 from pathlib import Path
@@ -32,7 +33,7 @@ from urllib.request import Request, urlopen
 
 USER_AGENT = "accompanist-dataset-downloader/1.0 (+https://github.com/; research use)"
 CHUNK = 1024 * 1024
-ALL_DATASETS = ("groove", "weimar", "jht", "filobass", "jazzsamba", "filosax")
+ALL_DATASETS = ("groove", "weimar", "jht", "filobass", "jazzsamba", "filosax", "mma_songs")
 
 
 def log(msg: str) -> None:
@@ -48,6 +49,14 @@ def data_dir() -> Path:
 
 def md5sum(path: Path) -> str:
     h = hashlib.md5()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(CHUNK), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def sha1sum(path: Path) -> str:
+    h = hashlib.sha1()
     with open(path, "rb") as fh:
         for block in iter(lambda: fh.read(CHUNK), b""):
             h.update(block)
@@ -70,6 +79,7 @@ def download_file(
     dest: Path,
     *,
     expected_md5: str | None = None,
+    expected_sha1: str | None = None,
     expected_size: int | None = None,
     timeout: int = 120,
 ) -> str:
@@ -79,7 +89,10 @@ def download_file(
     """
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists():
-        if expected_md5 is not None:
+        if expected_sha1 is not None:
+            if sha1sum(dest) == expected_sha1:
+                return "present"
+        elif expected_md5 is not None:
             if md5sum(dest) == expected_md5:
                 return "present"
         elif expected_size is not None:
@@ -109,6 +122,12 @@ def download_file(
         actual = md5sum(part)
         if actual != expected_md5:
             raise RuntimeError(f"md5 mismatch for {dest.name}: got {actual}, want {expected_md5}")
+    if expected_sha1 is not None:
+        actual = sha1sum(part)
+        if actual != expected_sha1:
+            raise RuntimeError(
+                f"sha1 mismatch for {dest.name}: got {actual}, want {expected_sha1}"
+            )
     part.replace(dest)
     return "downloaded"
 
@@ -129,6 +148,36 @@ def unzip_idempotent(zip_path: Path, dest_dir: Path) -> int:
             if target.exists() and target.stat().st_size == info.file_size:
                 continue
             zf.extract(info, dest_dir)
+            extracted += 1
+    return extracted
+
+
+def untar_idempotent(tar_path: Path, dest_dir: Path) -> int:
+    """Extract members of a ``.tar.gz`` into ``dest_dir`` without redoing work.
+
+    A regular-file member is skipped when a file of the recorded size already
+    exists at its target, so an interrupted extraction resumes on a re-run.
+    Members with absolute paths or ``..`` components (path traversal) are
+    refused. Returns the number of files newly written.
+    """
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_root = dest_dir.resolve()
+    extracted = 0
+    with tarfile.open(tar_path, "r:*") as tf:
+        for member in tf.getmembers():
+            if not member.isfile():
+                continue
+            target = (dest_dir / member.name).resolve()
+            if not str(target).startswith(str(dest_root) + os.sep):
+                raise RuntimeError(f"unsafe path in archive: {member.name!r}")
+            if target.exists() and target.stat().st_size == member.size:
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            src = tf.extractfile(member)
+            if src is None:
+                continue
+            with src, open(target, "wb") as fh:
+                shutil.copyfileobj(src, fh, CHUNK)
             extracted += 1
     return extracted
 
@@ -331,6 +380,41 @@ How to obtain (manual, one time):
     return f"filosax: licence and access note written, {state}"
 
 
+MMA_SONGS_VERSION = "25.05.0"
+MMA_SONGS_URL = f"https://www.mellowood.ca/mma/examples/mma-songs-{MMA_SONGS_VERSION}.tar.gz"
+# SHA1 published next to the download link on the MMA examples page.
+MMA_SONGS_SHA1 = "c7b14df31446193490b0f86d720c9c1d9daad73a"
+
+
+def dataset_mma_songs(root: Path, _max_bytes: int) -> str:
+    out = root / "mma_songs"
+    archive = out / f"mma-songs-{MMA_SONGS_VERSION}.tar.gz"
+    result = download_file(MMA_SONGS_URL, archive, expected_sha1=MMA_SONGS_SHA1, timeout=120)
+    unpacked = untar_idempotent(archive, out)
+    write_license(
+        out,
+        """
+MMA Songs archive (mma-songs-25.05.0)
+Source: https://www.mellowood.ca/mma/examples/examples.html
+  archive: https://www.mellowood.ca/mma/examples/mma-songs-25.05.0.tar.gz
+Contents: ~1,354 jazz standards (and a few country/Latin tunes) as MMA chord
+  charts (.mma text files). No audio or MIDI; symbolic changes only.
+Licence: Educational / private-research use only - not an open licence, no redistribution.
+Stated terms (verbatim, from the source page):
+  "Please respect other people's copyrights - these files are supplied for
+   educational purposes only and should most likely not be used for public
+   performance."
+Treatment: private research use only. These charts are NOT redistributed and
+  are never committed to the project; they stay in $DATA_DIR on the research
+  machine. The MMA tool itself is GPL, but these song files are third-party
+  transcriptions whose underlying compositions keep their own copyrights.
+Obtained: downloaded and unpacked by scripts/download_datasets.py.
+""",
+    )
+    tail = "" if result == "downloaded" else " (archive already present)"
+    return f"mma_songs: {unpacked} new files unpacked{tail}, licence written"
+
+
 DISPATCH = {
     "groove": dataset_groove,
     "weimar": dataset_weimar,
@@ -338,6 +422,7 @@ DISPATCH = {
     "filobass": dataset_filobass,
     "jazzsamba": dataset_jazzsamba,
     "filosax": dataset_filosax,
+    "mma_songs": dataset_mma_songs,
 }
 
 

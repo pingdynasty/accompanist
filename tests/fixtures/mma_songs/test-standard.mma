@@ -1,0 +1,24 @@
+// Test Standard
+
+Tempo 120
+KeySig F
+Groove Swing
+
+Begin Solo
+    Voice Piano1
+    Begin Riff
+        4c;
+    End
+End
+
+Set Foo Chord Riff \
+    1 8 90; 2 8 80
+
+ z * 2
+
+1    FM7
+2    D&7
+3    Gm7    /    C7
+4    FM7    D7@2.5
+5    +Bb7   /    -Am7>1
+6    F6     z!
