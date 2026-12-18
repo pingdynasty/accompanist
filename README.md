@@ -98,3 +98,12 @@ LIVE_MIDI=1 python scripts/play_m1.py --key "C major" --tempo 120 --feel 0.5 \
 Connect your keyboard to the `accompanist performer in` port and your synth to
 the `accompanist out` port.
 
+
+## Licence
+
+The code is licensed under the GNU General Public License, version 3 or (at your
+option) any later version; see `LICENSE`. The licence covers this repository's code
+only. Datasets, transcriptions and trained models are not part of the repository,
+and each dataset keeps its own terms; several (for example the Aebersold
+recordings, JazzSAMBA, MMA Songs and the Jazz Harmony Treebank) are restricted to
+non-commercial or private research use, and so are models trained on them.
