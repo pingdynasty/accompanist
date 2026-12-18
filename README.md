@@ -107,3 +107,7 @@ only. Datasets, transcriptions and trained models are not part of the repository
 and each dataset keeps its own terms; several (for example the Aebersold
 recordings, JazzSAMBA, MMA Songs and the Jazz Harmony Treebank) are restricted to
 non-commercial or private research use, and so are models trained on them.
+
+---
+
+Created by [Martin Klang](https://github.com/pingdynasty). Written by [ten thousand monkeys](https://tenkm.org).
