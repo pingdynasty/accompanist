@@ -50,9 +50,12 @@ from accompanist.tokenizer import MultiPartScore, Note, TokenizerConfig
 
 __all__ = [
     "CREPE_SR",
+    "AebersoldTrack",
     "Tier0Track",
     "TNote",
+    "load_tracks",
     "load_tier0_tracks",
+    "load_tier1_tracks",
     "audio_path",
     "split_channels",
     "run_torchcrepe",
@@ -75,6 +78,13 @@ __all__ = [
     "best_offset",
     "bass_onset_metrics",
     "chord_tone_rate",
+    "AnchorConfidence",
+    "anchor_chart_phase_detail",
+    "quality_gate",
+    "QUALITY_MIN_RATE",
+    "QUALITY_REVIEW_RATE",
+    "QUALITY_MIN_JUDGED",
+    "QUALITY_MAX_DRIFT",
 ]
 
 # torchcrepe expects 16 kHz mono audio.
@@ -101,11 +111,11 @@ class TNote:
 
 
 # ---------------------------------------------------------------------------
-# Manifest / tier-0 selection.
+# Manifest / tier selection.
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True)
-class Tier0Track:
-    """A tier-0 track as the manifest describes it."""
+class AebersoldTrack:
+    """A manifest track (tier 0 or tier 1) as the manifest describes it."""
 
     file: str
     volume: int
@@ -128,6 +138,10 @@ class Tier0Track:
         return None
 
 
+# Historical name for the track record, kept so existing callers keep working.
+Tier0Track = AebersoldTrack
+
+
 def _filobass_id(why: Sequence[str]) -> str | None:
     for tag in why:
         if tag.startswith("filobass:"):
@@ -135,36 +149,57 @@ def _filobass_id(why: Sequence[str]) -> str | None:
     return None
 
 
-def load_tier0_tracks(data_dir: str | Path) -> list[Tier0Track]:
-    """Every track the manifest marks tier 0, in manifest order."""
+def load_tracks(data_dir: str | Path, tier: int | None = None) -> list[AebersoldTrack]:
+    """Manifest tracks, in manifest order, optionally filtered to one ``tier``.
+
+    ``tier=None`` returns every track; an integer returns only the tracks the
+    manifest marks with that tier (0 = the pipeline-validation set, 1 = the M2
+    built-chart volumes).
+    """
     manifest = json.loads(
         (Path(data_dir) / "aebersold" / "manifest.json").read_text()
     )
-    out: list[Tier0Track] = []
+    out: list[AebersoldTrack] = []
     for t in manifest["tracks"]:
-        if 0 not in t.get("tiers", []):
+        tiers = t.get("tiers", [])
+        if tier is not None and tier not in tiers:
             continue
         why = tuple(t.get("why", []))
         out.append(
-            Tier0Track(
+            AebersoldTrack(
                 file=t["file"],
                 volume=t["volume"],
                 volume_title=t.get("volume_title", ""),
                 stereo_layout=t.get("stereo_layout", ""),
                 seconds=float(t.get("seconds", 0.0)),
                 why=why,
-                tiers=tuple(t.get("tiers", [])),
+                tiers=tuple(tiers),
                 filobass_id=_filobass_id(why),
             )
         )
     return out
 
 
-def audio_path(data_dir: str | Path, track: Tier0Track) -> Path:
+def load_tier0_tracks(data_dir: str | Path) -> list[AebersoldTrack]:
+    """Every track the manifest marks tier 0, in manifest order."""
+    return load_tracks(data_dir, 0)
+
+
+def load_tier1_tracks(data_dir: str | Path) -> list[AebersoldTrack]:
+    """Every track the manifest marks tier 1, in manifest order.
+
+    Tier 1 is the 129 split tracks of the M2 built-chart volumes (blues major
+    and minor, ii-V, cycles, rhythm changes, modal); the chart for each is built
+    from its volume form and key by ``scripts/build_aebersold_charts.py``.
+    """
+    return load_tracks(data_dir, 1)
+
+
+def audio_path(data_dir: str | Path, track: AebersoldTrack) -> Path:
     return Path(data_dir) / "aebersold" / track.file
 
 
-def track_stem(track: Tier0Track) -> str:
+def track_stem(track: AebersoldTrack) -> str:
     """A filesystem-safe stem matching ``build_aebersold_charts`` chart names."""
     import re
 
@@ -687,29 +722,101 @@ def anchor_chart_phase(
 
     Falls back to the piano when no bass was transcribed. Returns 0 for a chart
     with no chorus length (nothing to phase-align against), fewer than two
-    downbeats, or no harmonic evidence.
+    downbeats, or no harmonic evidence. See :func:`anchor_chart_phase_detail` for
+    the chosen anchor's confidence signal.
+    """
+    return anchor_chart_phase_detail(
+        chart_doc, downbeats_s, beats_s, bass, piano,
+        max_intro_bars=max_intro_bars, min_improvement=min_improvement,
+        beats_per_bar=beats_per_bar,
+    ).anchor
+
+
+@dataclass(frozen=True)
+class AnchorConfidence:
+    """The chosen count-in/intro anchor and how confidently it was chosen.
+
+    ``anchor`` is the detected-downbeat index where chorus 1 begins (the return
+    of :func:`anchor_chart_phase`). ``rate`` is the harmony part's chord-tone
+    agreement with the aligned chart at that anchor (``None`` when nothing could
+    be judged); ``base_rate`` is the agreement at anchor 0. ``margin`` is how
+    clearly the chosen anchor beats the best competing candidate shift (``rate``
+    minus the best other candidate's rate; ``None`` when there is only one
+    candidate). ``judged`` counts the harmony onsets a chord could judge at the
+    chosen anchor, and ``source`` is the part the anchor was scored on
+    (``"bass"``, ``"piano"`` or ``"none"``). A high ``rate`` means the
+    transcription agrees with the chart (good transcription, correct phase); a
+    low ``rate`` means weak transcription or a mis-built/mis-phased chart.
+    """
+
+    anchor: int
+    rate: float | None
+    base_rate: float | None
+    margin: float | None
+    judged: int
+    source: str
+
+
+def anchor_chart_phase_detail(
+    chart_doc: dict,
+    downbeats_s: Sequence[float],
+    beats_s: Sequence[float],
+    bass: Sequence[TNote],
+    piano: Sequence[TNote] | None = None,
+    *,
+    max_intro_bars: int = 4,
+    min_improvement: float = 0.02,
+    beats_per_bar: int = 4,
+) -> AnchorConfidence:
+    """Choose the count-in/intro anchor and report its confidence.
+
+    Same selection rule as :func:`anchor_chart_phase` (the small bar shift whose
+    chart best agrees with the transcribed bass, piano as the fallback), but
+    returns an :class:`AnchorConfidence` carrying the chord-tone agreement at the
+    chosen anchor, the agreement at no shift, the margin over the best competing
+    shift and the number of onsets judged. This is the per-track
+    anchor-confidence signal the tier-1 quality gate reads.
     """
     bpc = chart_doc.get("bars_per_chorus")
     downbeats = np.asarray(downbeats_s, dtype=np.float64)
     n = len(downbeats)
-    harmony = list(bass) if bass else list(piano or [])
+    use_bass = bool(bass)
+    harmony = list(bass) if use_bass else list(piano or [])
+    source = "bass" if use_bass else ("piano" if harmony else "none")
     if not bpc or n < 2 or not harmony:
-        return 0
+        return AnchorConfidence(
+            anchor=0, rate=None, base_rate=None, margin=None, judged=0, source=source
+        )
 
-    def score(anchor: int) -> float:
+    def score(anchor: int) -> tuple[float, int]:
         al = align_chart(chart_doc, downbeats, beats_s,
                          beats_per_bar=beats_per_bar, anchor_bar=anchor)
-        r = chord_tone_rate(harmony, beats_s, al)["rate"]
-        return r if r is not None else 0.0
+        ct = chord_tone_rate(harmony, beats_s, al)
+        rate = ct["rate"] if ct["rate"] is not None else 0.0
+        return rate, ct["judged"]
 
     kmax = min(int(max_intro_bars), n - 1)
-    base = score(0)
+    rates: dict[int, float] = {}
+    judged: dict[int, int] = {}
+    for anchor in range(0, kmax + 1):
+        rates[anchor], judged[anchor] = score(anchor)
+    base = rates[0]
     best_anchor, best_rate = 0, base
     for anchor in range(1, kmax + 1):
-        r = score(anchor)
+        r = rates[anchor]
         if r > best_rate + 1e-9 and r >= base + min_improvement:
             best_anchor, best_rate = anchor, r
-    return best_anchor
+
+    others = [r for a, r in rates.items() if a != best_anchor]
+    margin = (best_rate - max(others)) if others else None
+    return AnchorConfidence(
+        anchor=best_anchor,
+        rate=best_rate,
+        base_rate=base,
+        margin=margin,
+        judged=judged[best_anchor],
+        source=source,
+    )
 
 
 @dataclass
@@ -995,4 +1102,92 @@ def chord_tone_rate(
         "rate": tones / judged if judged else None,
         "chord_tones": tones,
         "judged": judged,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Per-track quality / anchor-confidence gate (issue57).
+# ---------------------------------------------------------------------------
+# Defaults for the tier-1 dataset gate, proposed from the tier-0 measurements
+# and revisited per run (documented in the report). The primary signal is the
+# harmony part's chord-tone agreement with the anchored chart
+# (:class:`AnchorConfidence.rate`): a well-transcribed, correctly-charted and
+# correctly-phased track lands most of its bass/piano onsets on chord tones, so
+# low agreement flags a weak transcription or a mis-built/mis-phased chart.
+QUALITY_MIN_RATE = 0.50
+QUALITY_REVIEW_RATE = 0.60
+QUALITY_MIN_JUDGED = 24
+QUALITY_MAX_DRIFT = 5.0
+
+
+def quality_gate(
+    confidence: AnchorConfidence,
+    *,
+    chart_status: str | None,
+    token_error: str | None,
+    n_bass_notes: int,
+    drift_bpm_per_min: float | None = None,
+    min_rate: float = QUALITY_MIN_RATE,
+    review_rate: float = QUALITY_REVIEW_RATE,
+    min_judged: int = QUALITY_MIN_JUDGED,
+    max_drift: float = QUALITY_MAX_DRIFT,
+) -> dict:
+    """Decide whether a transcribed track may enter the tier-1 fine-tune set.
+
+    Returns ``{"status", "include", "reasons", "rate", "margin", "judged",
+    "anchor", "source"}``. ``status`` is one of:
+
+    * ``"excluded"`` -- the track must not enter the set: no resolvable chart, a
+      tokenisation error, no transcribed bass, too few onsets judged against a
+      chord (``judged < min_judged``), or chord-tone agreement below ``min_rate``
+      (weak transcription or a mis-phased/mis-built chart).
+    * ``"flagged"`` -- kept, but its agreement sits in the review band
+      ``[min_rate, review_rate)`` or its tempo drift exceeds ``max_drift`` (a
+      likely half/double-time beat slip): usable but lower confidence.
+    * ``"included"`` -- clean: a resolved chart, agreement at or above
+      ``review_rate`` and no drift flag.
+
+    ``reasons`` lists the triggered conditions. The thresholds are parameters so
+    the build script can pass the values finalised from the run's distribution.
+    """
+    reasons: list[str] = []
+    rate = confidence.rate
+    if chart_status != "resolved":
+        reasons.append(f"chart_status={chart_status!r}")
+    if token_error:
+        reasons.append("token_error")
+    if n_bass_notes <= 0:
+        reasons.append("no_bass")
+    if rate is None:
+        reasons.append("no_chord_agreement")
+    elif rate < min_rate:
+        reasons.append(f"rate<{min_rate:.2f}")
+    if confidence.judged < min_judged:
+        reasons.append(f"judged<{min_judged}")
+
+    if reasons:
+        return _gate_result("excluded", False, reasons, confidence)
+
+    flags: list[str] = []
+    if rate is not None and rate < review_rate:
+        flags.append(f"rate<{review_rate:.2f}")
+    if drift_bpm_per_min is not None and abs(drift_bpm_per_min) > max_drift:
+        flags.append(f"drift>{max_drift:.1f}")
+    if flags:
+        return _gate_result("flagged", True, flags, confidence)
+    return _gate_result("included", True, [], confidence)
+
+
+def _gate_result(
+    status: str, include: bool, reasons: list[str], confidence: AnchorConfidence
+) -> dict:
+    return {
+        "status": status,
+        "include": include,
+        "reasons": reasons,
+        "rate": confidence.rate,
+        "margin": confidence.margin,
+        "judged": confidence.judged,
+        "anchor": confidence.anchor,
+        "source": confidence.source,
     }

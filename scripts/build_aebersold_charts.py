@@ -64,6 +64,21 @@ COVERAGE_FORM: dict[str, str | None] = {
 # Forms whose play-along cycles through all 12 keys rather than sitting in one.
 CYCLING_FORMS = {"ii_V_I", "circle_of_fifths"}
 
+# Tier-1 volumes whose every track shares one transposable form; each track's
+# concrete key comes from its title. Volumes not listed (the standards and
+# mixed-exercise volumes) have no single volume form, so a tier-1 track there is
+# resolved only when its own title names a form (a blues or rhythm-changes
+# keyword) and a key, else left unresolved rather than guessed.
+TIER1_VOLUME_FORM: dict[int, str] = {
+    42: "blues_major",   # Blues in All Keys
+    47: "rhythm_changes",  # "I Got Rhythm" changes in all keys
+    57: "blues_minor",   # Minor Blues in All Keys
+}
+
+# Volumes whose bare-chord tracks ("C7", "Bb7", ...) are a single static
+# dominant-seventh vamp.
+DOMINANT_WORKOUT_VOLUMES = {84}
+
 # Pitch class of each key name the title parser may produce.
 _KEY_PC = {name: pc for pc, name in enumerate(NOTE_NAMES)}
 _KEY_PC.update({"C#": 1, "D#": 3, "F#": 6, "G#": 8, "A#": 10})
@@ -270,17 +285,159 @@ def _filobass_id(why: list[str]) -> str | None:
     return None
 
 
-def build_all(data_dir: Path) -> list[TrackChart]:
+# ---------------------------------------------------------------------------
+# Tier 1: charts from each track's volume form and title key.
+# ---------------------------------------------------------------------------
+_LEADING_KEY = re.compile(r"^\s*([A-G](?:#|b)?)(?=[\s7]|$)")
+_TRAILING_KEY = re.compile(r"[-\s]([A-G](?:#|b)?)\s*$")
+_BARE_DOMINANT = re.compile(r"^\s*([A-G](?:#|b)?)7\s*$")
+_CYCLING_TITLE = re.compile(r"\b(?:all keys|each key|all twelve keys|twelve keys)\b", re.I)
+
+
+def track_key_from_title(title: str) -> tuple[str, int] | None:
+    """Key named by a tier-1 track title as ``(name, pitch_class)``, or ``None``.
+
+    Reads a key at the front of the title (``"Bb Rhytm"``, ``"D Minor Blues"``,
+    ``"C# Minor Blues"``) or at the end (``"Blues In F"``, ``"... - 03 - C"``).
+    A leading bare letter is accepted here because tier-1 volume/keyword routing
+    only calls this where the leading token is reliably the key.
+    """
+    text = (title or "").strip()
+    for match in (_LEADING_KEY.match(text), _TRAILING_KEY.search(text)):
+        if match is not None:
+            pc = _KEY_PC.get(match.group(1))
+            if pc is not None:
+                return match.group(1), pc
+    return None
+
+
+def _title_form(tune: str) -> str | None:
+    """A transposable form named by keywords in a track title, else ``None``."""
+    low = tune.lower()
+    if "minor blues" in low or ("blues" in low and "minor" in low):
+        return "blues_minor"
+    if "rhythm" in low or "rhytm" in low:
+        return "rhythm_changes"
+    if "blues" in low:
+        return "blues_major"
+    return None
+
+
+def _resolved_standard_chart(base: TrackChart, form: str, cycling: bool) -> None:
+    """Fill ``base`` with a resolved standard-form chart (single key or cycling)."""
+    chart = STANDARD_CHARTS[form]
+    base.form = form
+    base.bars_per_chorus = chart.bars_per_chorus
+    if cycling:
+        base.status = "resolved"
+        base.key = "all"
+        base.note = "practice track cycles the form through all 12 keys"
+        base.chart = {
+            "cycling": True,
+            "keys": {NOTE_NAMES[pc]: chart_bar_names(chart, pc) for pc in range(12)},
+        }
+        return
+    name, pc = track_key_from_title(base.tune)  # caller guarantees a key
+    base.status = "resolved"
+    base.key = name
+    base.key_pc = pc
+    base.chart = {"cycling": False, "bars": chart_bar_names(chart, pc)}
+
+
+def build_tier1_chart(track: dict, data_dir: Path) -> TrackChart:
+    """Build a tier-1 chart for one track.
+
+    A track that carries a tier-0 ``why`` tag keeps the authoritative tier-0
+    chart: a FiloBass-verified track uses its hand-checked FiloBass MusicXML
+    harmony, and a coverage track its standard form, so a track that sits in both
+    tiers gets the same (better) chart either build writes. An untagged tier-1
+    track is charted from its volume form and title key.
+
+    For an untagged track, resolution runs in order: a bare dominant-chord title
+    in a dominant-workout volume becomes a one-bar dominant vamp; a blues/rhythm
+    keyword in the title plus a key gives that form in that key; otherwise the
+    volume's form (vols 42, 47, 57) plus the title key, cycling through all keys
+    when the title says so. A track whose form or key cannot be determined is left
+    ``unresolved`` with a reason rather than charted on a guess, so the dataset
+    gate drops it.
+    """
+    why = track.get("why", [])
+    fb_id = _filobass_id(why)
+    if fb_id is not None:
+        return build_verified_chart(track, fb_id, data_dir)
+    if any(w.startswith("coverage") for w in why):
+        return build_coverage_chart(track, data_dir)
+
+    volume = track["volume"]
+    tune = _tune_from_file(track["file"])
+    base = TrackChart(
+        aebersold_file=track["file"],
+        volume=volume,
+        volume_title=track.get("volume_title", ""),
+        tune=tune,
+        source="volume_form",
+        form=None,
+        key=None,
+        key_pc=None,
+        tempo=_coverage_tempo(_book_ocr(data_dir, volume), tune),
+        bars_per_chorus=None,
+        status="unresolved",
+        note="",
+    )
+
+    dom = _BARE_DOMINANT.match(tune)
+    if dom is not None and volume in DOMINANT_WORKOUT_VOLUMES:
+        pc = _KEY_PC.get(dom.group(1))
+        if pc is not None:
+            base.source = "dominant_vamp"
+            base.form = "dominant_vamp"
+            base.key = dom.group(1)
+            base.key_pc = pc
+            base.bars_per_chorus = 1
+            base.status = "resolved"
+            base.note = "single static dominant-seventh vamp (one-bar form)"
+            base.chart = {"cycling": False, "bars": [f"{NOTE_NAMES[pc]}7"]}
+            return base
+
+    cycling = bool(_CYCLING_TITLE.search(tune))
+    form = _title_form(tune) or TIER1_VOLUME_FORM.get(volume)
+    if form is None:
+        base.note = (
+            f"vol {volume} track {tune!r}: no volume form and no blues/rhythm "
+            "keyword in the title; left unresolved rather than guessed"
+        )
+        return base
+    key = track_key_from_title(tune)
+    # A concrete key in the title wins over a cycling hint: a per-key track in an
+    # "all keys" volume carries "All Keys" in its name but states one key.
+    if key is not None:
+        cycling = False
+    elif not cycling:
+        base.form = form
+        base.note = (
+            f"form {form!r} assigned from "
+            f"{'title keyword' if _title_form(tune) else f'vol {volume}'} but no "
+            f"key determinable from title {tune!r}; left unresolved"
+        )
+        return base
+    _resolved_standard_chart(base, form, cycling)
+    return base
+
+
+def build_all(data_dir: Path, tier: int = 0) -> list[TrackChart]:
     manifest = json.loads((data_dir / "aebersold" / "manifest.json").read_text())
-    tier0 = [t for t in manifest["tracks"] if 0 in t.get("tiers", [])]
+    tracks = [t for t in manifest["tracks"] if tier in t.get("tiers", [])]
     charts: list[TrackChart] = []
-    for track in tier0:
-        why = track.get("why", [])
-        fb_id = _filobass_id(why)
-        if fb_id is not None:
-            charts.append(build_verified_chart(track, fb_id, data_dir))
+    for track in tracks:
+        if tier == 0:
+            why = track.get("why", [])
+            fb_id = _filobass_id(why)
+            if fb_id is not None:
+                charts.append(build_verified_chart(track, fb_id, data_dir))
+            else:
+                charts.append(build_coverage_chart(track, data_dir))
         else:
-            charts.append(build_coverage_chart(track, data_dir))
+            charts.append(build_tier1_chart(track, data_dir))
     return charts
 
 
@@ -293,7 +450,7 @@ def _summarise(charts: list[TrackChart]) -> dict:
             key = c.form or "unknown"
             by_form[key] = by_form.get(key, 0) + 1
     return {
-        "tier0_tracks": len(charts),
+        "tracks": len(charts),
         "resolved": resolved,
         "unresolved": len(charts) - resolved,
         "resolved_by_form": by_form,
@@ -312,6 +469,10 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="output dir (default: <data-dir>/aebersold/derived/charts)",
     )
+    parser.add_argument(
+        "--tier", type=int, default=0, choices=[0, 1],
+        help="which manifest tier to build charts for (default 0)",
+    )
     args = parser.parse_args(argv)
     if not args.data_dir:
         raise SystemExit("set DATA_DIR or pass --data-dir")
@@ -319,16 +480,17 @@ def main(argv: list[str] | None = None) -> int:
     out = Path(args.out) if args.out else data_dir / "aebersold" / "derived" / "charts"
     out.mkdir(parents=True, exist_ok=True)
 
-    charts = build_all(data_dir)
+    charts = build_all(data_dir, tier=args.tier)
     for chart in charts:
         stem = f"vol{chart.volume:03d}_{Path(chart.aebersold_file).stem}"
         stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", stem)
         (out / f"{stem}.json").write_text(json.dumps(asdict(chart), indent=2) + "\n")
 
     summary = _summarise(charts)
-    (out / "_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    summary["tier"] = args.tier
+    (out / f"_summary_tier{args.tier}.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary, indent=2))
-    print(f"wrote {len(charts)} track charts to {out}")
+    print(f"wrote {len(charts)} tier-{args.tier} track charts to {out}")
     return 0
 
 

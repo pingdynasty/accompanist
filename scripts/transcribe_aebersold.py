@@ -119,10 +119,25 @@ def anchor_bar_for(chart_doc, bass, piano, downbeats, beats) -> int:
     return A.anchor_chart_phase(chart_doc, downbeats, beats, bass, piano)
 
 
+def _chart_resolved(charts_dir: Path, track) -> bool:
+    """True when the track's derived chart exists and resolved to a progression."""
+    chart_path = charts_dir / f"{A.track_stem(track)}.json"
+    if not chart_path.is_file():
+        return False
+    try:
+        return json.loads(chart_path.read_text()).get("status") == "resolved"
+    except (OSError, ValueError):
+        return False
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", default=os.environ.get("DATA_DIR"))
     parser.add_argument("--out", default=None, help="derived dir, default <data>/aebersold/derived")
+    parser.add_argument(
+        "--tier", type=int, default=0, choices=[0, 1],
+        help="which manifest tier to transcribe (default 0)",
+    )
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--only", default=None, help="substring filter on the track file path")
     parser.add_argument(
@@ -131,6 +146,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--crepe-model", default="tiny", choices=["tiny", "full"])
     parser.add_argument(
         "--resume", action="store_true", help="skip tracks whose metrics already exist"
+    )
+    parser.add_argument(
+        "--skip-unresolved", action="store_true",
+        help="skip tracks whose derived chart is missing or unresolved (only tracks "
+             "with a resolved chart can enter the dataset)",
     )
     parser.add_argument(
         "--rescore",
@@ -176,11 +196,13 @@ def main(argv: list[str] | None = None) -> int:
     sync_index = filobass_syncpoints_index(data_dir)
     verified = load_verified_offsets()
 
-    tracks = A.load_tier0_tracks(data_dir)
+    tracks = A.load_tracks(data_dir, args.tier)
     if args.only:
         tracks = [t for t in tracks if args.only in t.file]
     if args.only_verified:
         tracks = [t for t in tracks if t.filobass_id is not None]
+    if args.skip_unresolved:
+        tracks = [t for t in tracks if _chart_resolved(charts_dir, t)]
     if args.limit:
         tracks = tracks[: args.limit]
 
@@ -360,7 +382,7 @@ def rescore(data_dir: Path, derived: Path, args) -> int:
     tokens_dir = derived / "tokens"
     metrics_dir = derived / "metrics"
 
-    tracks = A.load_tier0_tracks(data_dir)
+    tracks = A.load_tracks(data_dir, args.tier)
     if args.only:
         tracks = [t for t in tracks if args.only in t.file]
     if args.only_verified:

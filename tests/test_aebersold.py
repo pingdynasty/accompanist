@@ -367,6 +367,101 @@ def test_chord_tone_rate_over_judged_onsets():
 
 
 # ---------------------------------------------------------------------------
+# Tier selection / loader.
+# ---------------------------------------------------------------------------
+def _write_manifest(path: Path) -> None:
+    manifest = {
+        "tracks": [
+            {"volume": 2, "volume_title": "Blues", "file": "vol_002/a.mp3",
+             "stereo_layout": "split", "seconds": 60.0, "tiers": [0],
+             "why": ["filobass:7"]},
+            {"volume": 42, "volume_title": "Blues All Keys", "file": "vol_042/b.mp3",
+             "stereo_layout": "split", "seconds": 60.0, "tiers": [1], "why": []},
+            {"volume": 54, "volume_title": "Maiden", "file": "vol_054/c.mp3",
+             "stereo_layout": "split", "seconds": 60.0, "tiers": [0, 1],
+             "why": ["coverage:modal"]},
+        ]
+    }
+    (path / "aebersold").mkdir(parents=True, exist_ok=True)
+    (path / "aebersold" / "manifest.json").write_text(__import__("json").dumps(manifest))
+
+
+def test_load_tracks_filters_by_tier(tmp_path: Path):
+    _write_manifest(tmp_path)
+    assert {t.volume for t in A.load_tier0_tracks(tmp_path)} == {2, 54}
+    assert {t.volume for t in A.load_tier1_tracks(tmp_path)} == {42, 54}
+    assert len(A.load_tracks(tmp_path)) == 3
+    t0 = A.load_tier0_tracks(tmp_path)[0]
+    assert t0.filobass_id == "7"
+    assert isinstance(t0, A.AebersoldTrack)
+
+
+# ---------------------------------------------------------------------------
+# Anchor-confidence detail and the quality gate.
+# ---------------------------------------------------------------------------
+def test_anchor_chart_phase_detail_reports_confidence():
+    beats = np.arange(0.0, 20.0, 0.5)
+    downbeats = np.arange(0.0, 20.0, 2.0)
+    doc, roots = _roots_chart()
+    bass = _bass_on_form(downbeats, roots, ["C", "C", "G", "G"], start_bar=2)
+    conf = A.anchor_chart_phase_detail(doc, downbeats, beats, bass)
+    assert conf.anchor == 2
+    assert conf.source == "bass"
+    assert conf.rate is not None and conf.rate > 0.9  # roots agree with the chart
+    assert conf.judged > 0
+    # Confidence equals anchor_chart_phase's choice.
+    assert conf.anchor == A.anchor_chart_phase(doc, downbeats, beats, bass)
+
+
+def test_anchor_chart_phase_detail_no_evidence():
+    beats = np.arange(0.0, 20.0, 0.5)
+    downbeats = np.arange(0.0, 20.0, 2.0)
+    doc, _ = _roots_chart()
+    conf = A.anchor_chart_phase_detail(doc, downbeats, beats, [])
+    assert conf.anchor == 0
+    assert conf.rate is None and conf.judged == 0 and conf.source == "none"
+
+
+def _conf(rate, judged=100, anchor=0, margin=0.1, source="bass"):
+    return A.AnchorConfidence(anchor=anchor, rate=rate, base_rate=rate,
+                              margin=margin, judged=judged, source=source)
+
+
+def test_quality_gate_includes_clean_track():
+    g = A.quality_gate(_conf(0.75), chart_status="resolved", token_error=None,
+                       n_bass_notes=200, drift_bpm_per_min=1.0)
+    assert g["status"] == "included" and g["include"] is True
+    assert g["reasons"] == []
+
+
+def test_quality_gate_flags_review_band_and_drift():
+    g = A.quality_gate(_conf(0.55), chart_status="resolved", token_error=None,
+                       n_bass_notes=200, drift_bpm_per_min=1.0)
+    assert g["status"] == "flagged" and g["include"] is True
+    drifted = A.quality_gate(_conf(0.75), chart_status="resolved", token_error=None,
+                             n_bass_notes=200, drift_bpm_per_min=42.0)
+    assert drifted["status"] == "flagged" and drifted["include"] is True
+
+
+def test_quality_gate_excludes_low_rate_and_unresolved_and_no_bass():
+    low = A.quality_gate(_conf(0.30), chart_status="resolved", token_error=None,
+                         n_bass_notes=200)
+    assert low["status"] == "excluded" and low["include"] is False
+    unresolved = A.quality_gate(_conf(0.80), chart_status="unresolved",
+                                token_error=None, n_bass_notes=200)
+    assert unresolved["include"] is False
+    no_bass = A.quality_gate(_conf(0.80), chart_status="resolved", token_error=None,
+                             n_bass_notes=0)
+    assert no_bass["include"] is False
+    few = A.quality_gate(_conf(0.80, judged=3), chart_status="resolved",
+                         token_error=None, n_bass_notes=200)
+    assert few["include"] is False and any("judged" in r for r in few["reasons"])
+    tok = A.quality_gate(_conf(0.80), chart_status="resolved",
+                         token_error="boom", n_bass_notes=200)
+    assert tok["include"] is False
+
+
+# ---------------------------------------------------------------------------
 # Model wrappers with injected stubs (no torch / torchcrepe / beat_this / basic_pitch).
 # ---------------------------------------------------------------------------
 def test_run_torchcrepe_with_stubs():
