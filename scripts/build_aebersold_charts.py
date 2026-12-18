@@ -45,7 +45,10 @@ from accompanist.charts import (  # noqa: E402
     STANDARD_CHARTS,
     chart_bar_names,
 )
+from accompanist.jht import load_jht  # noqa: E402
+from accompanist.mma_songs import load_mma_songs  # noqa: E402
 from accompanist.musicxml_charts import detect_period, parse_musicxml  # noqa: E402
+from accompanist.splits import normalize_tune_title  # noqa: E402
 
 # Coverage "why" tag -> standard transposable form. Tags with no standard
 # single-key form (a ballad or bossa is a feel, not a reusable progression) map
@@ -460,16 +463,252 @@ def _resolved_standard_chart(base: TrackChart, form: str, cycling: bool) -> None
     base.chart = {"cycling": False, "bars": chart_bar_names(chart, pc)}
 
 
-def build_tier1_chart(track: dict, data_dir: Path) -> TrackChart:
+# ---------------------------------------------------------------------------
+# Lead-sheet matching: chart the tune-specific tracks from JHT / MMA-songs.
+# ---------------------------------------------------------------------------
+# The volume-form rules above resolve the blues/rhythm/vamp practice volumes, but
+# the tune-specific volumes (Vol 50 "The Magic of Miles", Vol 54 "Maiden Voyage",
+# Vol 88 "Millennium Blues", and the standards scattered through Vols 16/84) carry
+# real tunes whose changes cannot be reconstructed from a form and a key. Those
+# are charted here by matching the track's tune to a lead sheet in the Jazz
+# Harmony Treebank (``$DATA_DIR/jht``, CC-BY-NC-SA-4.0) or the MMA-songs archive
+# (``$DATA_DIR/mma_songs``, educational/private-research use), reusing the chart
+# representation (the sub-bar harmonic-rhythm cells) rather than inventing a new
+# format. A track whose tune has no lead-sheet match stays unresolved: a cycle /
+# turnaround / "Dim" exercise, or an Aebersold original, is never charted on a
+# guess. Nothing from either corpus is committed; the matched charts are generic
+# concrete chord progressions written only under ``$DATA_DIR/aebersold/derived/``.
+#
+# JHT leadsheet operators (``^`` major, ``%``/``h`` half-diminished, ``o``
+# diminished, ``m^`` minor-major, ``+`` augmented, ``-`` minor) and MMA's ``M``
+# major are rewritten to the canonical quality spellings that
+# :func:`accompanist.aebersold.chord_to_pitch_classes` and ``to_band_chord_label``
+# parse; everything else (``7``, ``m7``, ``m6``, ``6``, ``sus``, extensions)
+# passes through unchanged.
+
+
+def leadsheet_symbol_to_canonical(label: str | None) -> str | None:
+    """Rewrite a JHT / MMA leadsheet chord symbol to the canonical spelling.
+
+    Keeps the root, drops any slash bass (it does not change the chord tones the
+    gate judges), and translates the leadsheet quality operators to the forms the
+    Aebersold chord parser understands. Returns ``None`` for an empty or
+    rootless label.
+    """
+    text = (label or "").strip()
+    if not text:
+        return None
+    root = None
+    quality = ""
+    for length in (2, 1):
+        if text[:length] in _KEY_PC:
+            root = text[:length]
+            quality = text[length:]
+            break
+    if root is None:
+        return None
+    quality = quality.split("/", 1)[0].strip()
+    if quality.startswith("m^") or quality.startswith("-^"):
+        canon = "mmaj7"
+    elif quality.startswith("^"):
+        canon = "maj" + quality[1:]
+    elif quality[:1] == "M" and not quality.startswith(("Maj", "Min", "M7b5")):
+        canon = "maj" + quality[1:]
+    elif quality[:1] in ("%", "h"):
+        canon = "m7b5"
+    elif quality[:1] in ("o", "\u00b0"):
+        canon = "dim7" if "7" in quality else "dim"
+    elif quality[:1] == "+":
+        canon = "aug"
+    elif quality[:1] == "-":
+        canon = "m" + quality[1:]
+    else:
+        canon = quality
+    return f"{root}{canon}"
+
+
+def _even_divisors(n: int) -> list[int]:
+    return [d for d in range(1, n + 1) if n % d == 0]
+
+
+def _reduce_bar_cells(
+    per_beat: list[str | None], beats_per_bar: int
+) -> list[str] | str | None:
+    """Collapse per-beat sounding chords to the minimal even sub-bar cell.
+
+    ``per_beat`` is the chord sounding at each beat of the bar (a sustained chord
+    repeats). The smallest even subdivision of the bar whose segments are each a
+    single chord becomes the cell: a bar held on one chord is a single label, a
+    chord that changes at the half-bar is a two-label cell, and so on. A bar with
+    no chord is ``None``; a bar whose changes do not fall on an even grid falls
+    back to one label per beat.
+    """
+    if all(v is None for v in per_beat):
+        return None
+    for d in _even_divisors(beats_per_bar):
+        seg = beats_per_bar // d
+        reps: list[str] = []
+        ok = True
+        for i in range(d):
+            chunk = [c for c in per_beat[i * seg:(i + 1) * seg] if c is not None]
+            if not chunk or any(c != chunk[0] for c in chunk):
+                ok = False
+                break
+            reps.append(chunk[0])
+        if ok:
+            return reps[0] if d == 1 else reps
+    first = next(v for v in per_beat if v is not None)
+    return [v if v is not None else first for v in per_beat]
+
+
+def leadsheet_bars_to_cells(
+    onsets: list[tuple[int, float, str | None]],
+    num_bars: int,
+    beats_per_bar: int,
+) -> list[object]:
+    """Per-bar chart cells for a lead sheet's chord onsets.
+
+    ``onsets`` is ``(bar, beat, canonical_label)`` with ``beat`` 1-indexed; a
+    chord sustains until the next onset, carrying across bars. For a 4/4 tune each
+    bar becomes a sub-bar cell (:func:`_reduce_bar_cells`); for any other meter
+    each bar collapses to the chord on its downbeat, because the detected-bar
+    alignment subdivides a bar on a four-beat grid and an odd-meter sub-bar chord
+    would land off the beat.
+    """
+    by_bar: dict[int, dict[int, str | None]] = {}
+    for bar, beat, label in onsets:
+        slot = max(1, min(beats_per_bar, int(round(beat))))
+        by_bar.setdefault(bar, {})[slot] = label
+    cells: list[object] = []
+    carry: str | None = None
+    for b in range(num_bars):
+        slots = by_bar.get(b, {})
+        per_beat: list[str | None] = []
+        for s in range(1, beats_per_bar + 1):
+            if s in slots:
+                carry = slots[s]
+            per_beat.append(carry)
+        if beats_per_bar == 4:
+            cells.append(_reduce_bar_cells(per_beat, 4))
+        else:
+            cells.append(per_beat[0])
+    return cells
+
+
+def _meter_beats(meter: str) -> int:
+    """Beats per bar from a ``"num/den"`` meter string, defaulting to 4."""
+    if meter and "/" in meter:
+        num = meter.split("/", 1)[0]
+        if num.isdigit() and int(num) > 0:
+            return int(num)
+    return 4
+
+
+def _leadsheet_entry(
+    source: str, title: str, key: str, num_bars: int, cells: list[object]
+) -> dict:
+    return {"source": source, "title": title, "key": key,
+            "bars_per_chorus": num_bars, "cells": cells}
+
+
+def load_leadsheet_index(data_dir: Path) -> dict[str, dict]:
+    """Normalised-tune-title -> matched lead-sheet chart, JHT preferred over MMA.
+
+    Each value is the tune's chart as per-bar cells plus its bar count and key,
+    ready to drop into a :class:`TrackChart`. MMA-songs are loaded first and JHT
+    second so a tune present in both takes the hand-curated treebank chart. A
+    corpus that is not present under ``data_dir`` is skipped, so the matcher
+    simply resolves fewer tracks rather than failing.
+    """
+    index: dict[str, dict] = {}
+    try:
+        for song in load_mma_songs(data_dir):
+            norm = normalize_tune_title(song.title)
+            if not norm or song.num_bars <= 0:
+                continue
+            onsets = [
+                (c.bar, c.beat, leadsheet_symbol_to_canonical(c.label))
+                for c in song.chords
+            ]
+            cells = leadsheet_bars_to_cells(
+                onsets, song.num_bars, _meter_beats(song.meter))
+            if any(c is not None for c in cells):
+                index.setdefault(norm, _leadsheet_entry(
+                    "mma", song.title, song.key, song.num_bars, cells))
+    except (FileNotFoundError, OSError):
+        pass
+    try:
+        for tune in load_jht(data_dir):
+            norm = normalize_tune_title(tune.title)
+            if not norm or tune.num_bars <= 0:
+                continue
+            onsets = [
+                (c.bar, c.beat, leadsheet_symbol_to_canonical(c.label))
+                for c in tune.chords
+            ]
+            cells = leadsheet_bars_to_cells(
+                onsets, tune.num_bars, _meter_beats(tune.meter))
+            if any(c is not None for c in cells):
+                index[norm] = _leadsheet_entry(
+                    "jht", tune.title, tune.key, tune.num_bars, cells)
+    except (FileNotFoundError, OSError):
+        pass
+    return index
+
+
+def match_leadsheet_chart(base: TrackChart, index: dict[str, dict]) -> TrackChart | None:
+    """Resolve an otherwise-unresolved tier-1 track from a lead-sheet match.
+
+    Looks the track's tune up in the lead-sheet index by normalised title. On a
+    match, fills ``base`` with the matched chart (sub-bar cells, bar count and
+    key) and returns it; on no match returns ``None`` so the track stays
+    unresolved rather than guessed.
+    """
+    norm = normalize_tune_title(base.tune or "")
+    entry = index.get(norm) if norm else None
+    if entry is None:
+        return None
+    base.status = "resolved"
+    base.source = f"leadsheet_{entry['source']}:{entry['title']}"
+    base.form = "leadsheet"
+    base.key = entry["key"] or None
+    base.key_pc = None
+    base.bars_per_chorus = entry["bars_per_chorus"]
+    base.note = (
+        f"matched to {entry['source'].upper()} lead sheet {entry['title']!r} "
+        f"({entry['bars_per_chorus']} bars); sub-bar harmonic rhythm from the "
+        "lead sheet, not committed"
+    )
+    base.chart = {
+        "cycling": False,
+        "bars": entry["cells"],
+        "leadsheet_source": entry["source"],
+        "leadsheet_title": entry["title"],
+    }
+    return base
+
+
+def build_tier1_chart(
+    track: dict, data_dir: Path, leadsheet_index: dict[str, dict] | None = None
+) -> TrackChart:
     """Build a tier-1 chart for one track, with upgraded harmonic rhythm.
 
     Resolves the chart as :func:`_build_tier1_chart_raw` does, then re-times the
     complex built forms (bebop blues for Vol 42, bebop rhythm changes for the
     rhythm-changes tracks) to their sub-bar harmonic rhythm via
     :func:`apply_tier1_upgrade`. FiloBass, dominant-vamp and plain-blues charts
-    pass through unchanged.
+    pass through unchanged. A track the form/key rules cannot resolve is matched
+    to a JHT / MMA-songs lead sheet (:func:`match_leadsheet_chart`) when a
+    ``leadsheet_index`` is supplied, so the tune-specific standards are charted
+    from a real lead sheet rather than left out; a matched chart already carries
+    the lead sheet's own harmonic rhythm, so the built-form upgrade is skipped.
     """
-    return apply_tier1_upgrade(_build_tier1_chart_raw(track, data_dir), track["volume"])
+    raw = _build_tier1_chart_raw(track, data_dir)
+    if raw.status != "resolved" and leadsheet_index:
+        matched = match_leadsheet_chart(raw, leadsheet_index)
+        if matched is not None:
+            return matched
+    return apply_tier1_upgrade(raw, track["volume"])
 
 
 def _build_tier1_chart_raw(track: dict, data_dir: Path) -> TrackChart:
@@ -555,6 +794,7 @@ def _build_tier1_chart_raw(track: dict, data_dir: Path) -> TrackChart:
 def build_all(data_dir: Path, tier: int = 0) -> list[TrackChart]:
     manifest = json.loads((data_dir / "aebersold" / "manifest.json").read_text())
     tracks = [t for t in manifest["tracks"] if tier in t.get("tiers", [])]
+    leadsheet_index = load_leadsheet_index(data_dir) if tier != 0 else None
     charts: list[TrackChart] = []
     for track in tracks:
         if tier == 0:
@@ -565,23 +805,28 @@ def build_all(data_dir: Path, tier: int = 0) -> list[TrackChart]:
             else:
                 charts.append(build_coverage_chart(track, data_dir))
         else:
-            charts.append(build_tier1_chart(track, data_dir))
+            charts.append(build_tier1_chart(track, data_dir, leadsheet_index))
     return charts
 
 
 def _summarise(charts: list[TrackChart]) -> dict:
     by_form: dict[str, int] = {}
+    by_leadsheet_source: dict[str, int] = {}
     resolved = 0
     for c in charts:
         if c.status == "resolved":
             resolved += 1
             key = c.form or "unknown"
             by_form[key] = by_form.get(key, 0) + 1
+            if isinstance(c.chart, dict) and c.chart.get("leadsheet_source"):
+                src = c.chart["leadsheet_source"]
+                by_leadsheet_source[src] = by_leadsheet_source.get(src, 0) + 1
     return {
         "tracks": len(charts),
         "resolved": resolved,
         "unresolved": len(charts) - resolved,
         "resolved_by_form": by_form,
+        "leadsheet_matches_by_source": by_leadsheet_source,
     }
 
 
