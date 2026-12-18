@@ -73,6 +73,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--reference",
         help="M2: reference stats file (default: the committed reference).",
     )
+    parser.add_argument(
+        "--real-pairs",
+        help=(
+            "M2: real-source stage_c test subset directory (accompanist-idseq-v1 "
+            "with records.jsonl). Measures the real rhythm-section ranges "
+            "(FiloBass/JazzSAMBA/Groove) and compares the band's output against "
+            "them in a separate report section."
+        ),
+    )
     return parser.parse_args(argv)
 
 
@@ -113,6 +122,7 @@ def main(argv: list[str] | None = None) -> int:
             key_pcs=_int_list(args.keys),
             choruses=args.choruses,
             reference_path=args.reference,
+            real_pairs_path=args.real_pairs,
         )
         print(f"eval (M2): wrote {result.report_path}")
         print(f"  form.chord_position_error_rate: {_fmt(result.form.chord_position_error_rate)}")
@@ -121,6 +131,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  responsiveness.responded_fraction: {_fmt(rf)}")
         for part in sorted(result.parts):
             print(f"  part {part}: {sorted(result.parts[part].metrics)}")
+        if result.real_pairs is not None:
+            rp = result.real_pairs
+            print(
+                f"  real-pair sources: {rp.sources} "
+                f"({rp.real_sequences} real sequences)"
+            )
         return 0
 
     result = evaluate_checkpoint(
