@@ -101,6 +101,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "recorded in the report). Every decoded beat is still judged."
         ),
     )
+    parser.add_argument(
+        "--decode-seed",
+        type=int,
+        default=0,
+        help=(
+            "M2: seed for the band's seeded sampling decode, so the score is "
+            "reproducible (recorded in the report). Default 0."
+        ),
+    )
+    parser.add_argument(
+        "--greedy-decode",
+        action="store_true",
+        help=(
+            "M2: use the original greedy (argmax) band decode instead of the "
+            "de-degenerated sampling decode, for a before/after comparison."
+        ),
+    )
     return parser.parse_args(argv)
 
 
@@ -144,6 +161,8 @@ def main(argv: list[str] | None = None) -> int:
             real_pairs_path=args.real_pairs,
             filobass_charts_path=args.filobass_charts,
             max_decode_bars=args.max_decode_bars,
+            decode_seed=args.decode_seed,
+            greedy_decode=args.greedy_decode,
         )
         print(f"eval (M2): wrote {result.report_path}")
         print(f"  form.chord_position_error_rate: {_fmt(result.form.chord_position_error_rate)}")

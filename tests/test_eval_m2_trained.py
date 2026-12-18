@@ -216,6 +216,114 @@ def test_trained_band_runs_through_evaluate_m2(tmp_path):
     assert result.form.chord_position_error_rate is not None
 
 
+# -- De-degenerated decode (sampling + per-part density floor) ------------------
+
+
+def _score_signature(score) -> dict:
+    """A comparable summary of a decoded score (pitches and times per part)."""
+    return {
+        part: [(n.pitch, round(n.start, 6), round(n.end, 6), n.velocity) for n in notes]
+        for part, notes in sorted(score.parts.items())
+    }
+
+
+def test_sampling_decode_is_reproducible(tmp_path):
+    # The default decode samples, but a fixed seed reproduces it exactly, so the
+    # gate and the authoritative score are deterministic.
+    config = _band_config()
+    ckpt = load_band_checkpoint(_write_trained_band(tmp_path / "b.ckpt", config))
+    assert not ckpt.model.greedy  # the de-degenerated decode is the default
+    ckpt.model.max_bars = 3
+    ckpt.model.seed = 7
+    chart = standard_chart_expectations(["ii_V_I"], [0], choruses=1)[0]
+    first = ckpt.model.accompany_chart(chart, ckpt.config, None)
+    second = ckpt.model.accompany_chart(chart, ckpt.config, None)
+    assert _score_signature(first) == _score_signature(second)
+
+
+def test_density_floor_keeps_melodic_voice_sounding(tmp_path):
+    # The per-part minimum-density floor forces the melodic voice (last in the
+    # part order, so the greedy decode could skip it every tick) to sound at
+    # least about once per bar, so it is never left near-silent.
+    config = _band_config()
+    ckpt = load_band_checkpoint(_write_trained_band(tmp_path / "b.ckpt", config))
+    band = ckpt.model
+    band.max_bars = 4
+    band.min_onsets_per_bar = 1.0
+    chart = standard_chart_expectations(["ii_V_I"], [0], choruses=1)[0]
+    score = band.accompany_chart(chart, ckpt.config, None)
+    melodic = score.parts.get("melodic", [])
+    # Four decoded bars with a one-onset-per-bar floor: at least one per bar
+    # (minus a boundary allowance).
+    assert len(melodic) >= 3
+
+
+def test_density_floor_off_is_allowed(tmp_path):
+    # With the floor disabled the decode still produces well-formed output; the
+    # floor is an independent, switchable lever.
+    config = _band_config()
+    ckpt = load_band_checkpoint(_write_trained_band(tmp_path / "b.ckpt", config))
+    band = ckpt.model
+    band.max_bars = 2
+    band.min_onsets_per_bar = 0.0
+    assert band.floor_gap == 0
+    chart = standard_chart_expectations(["ii_V_I"], [0], choruses=1)[0]
+    score = band.accompany_chart(chart, ckpt.config, None)
+    for notes in score.parts.values():
+        for n in notes:
+            assert config.min_pitch <= n.pitch <= config.max_pitch
+            assert n.end > n.start
+
+
+def test_greedy_decode_selectable_and_deterministic(tmp_path):
+    # Greedy stays selectable for the before/after comparison and is deterministic
+    # by construction (argmax, no sampling).
+    config = _band_config()
+    ckpt = load_band_checkpoint(_write_trained_band(tmp_path / "b.ckpt", config))
+    band = ckpt.model
+    band.greedy = True
+    band.max_bars = 3
+    chart = standard_chart_expectations(["ii_V_I"], [0], choruses=1)[0]
+    first = band.accompany_chart(chart, ckpt.config, None)
+    second = band.accompany_chart(chart, ckpt.config, None)
+    assert _score_signature(first) == _score_signature(second)
+
+
+def test_evaluate_m2_records_decode_provenance(tmp_path):
+    # The eval records the decode mode and seed so the authoritative score states
+    # the exact decode it used; --greedy-decode toggles the mode.
+    config = _band_config()
+    ckpt_path = _write_trained_band(tmp_path / "b.ckpt", config)
+    out = tmp_path / "eval"
+    result = evaluate_m2_checkpoint(
+        ckpt_path,
+        out_dir=out,
+        history_path=out / "history.jsonl",
+        chart_names=["ii_V_I"],
+        key_pcs=[0],
+        choruses=1,
+        decode_seed=11,
+    )
+    decode = result.provenance["decode"]
+    assert decode["mode"] == "sampling"
+    assert decode["seed"] == 11
+    assert decode["min_onsets_per_bar"] > 0
+    metrics = json.loads((result.report_path.parent / "metrics.json").read_text())
+    assert metrics["provenance"]["decode"]["seed"] == 11
+    assert "Band decode: sampling (seed 11" in result.report_path.read_text()
+
+    greedy = evaluate_m2_checkpoint(
+        ckpt_path,
+        out_dir=out,
+        history_path=out / "history.jsonl",
+        chart_names=["ii_V_I"],
+        key_pcs=[0],
+        choruses=1,
+        greedy_decode=True,
+    )
+    assert greedy.provenance["decode"]["mode"] == "greedy"
+
+
 # -- Loader dispatch -----------------------------------------------------------
 
 

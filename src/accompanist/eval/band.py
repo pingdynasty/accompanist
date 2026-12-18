@@ -67,6 +67,22 @@ DEFAULT_PART_NAMES: tuple[str, ...] = ("performer", "bass", "piano", "drums", "m
 # The input part; the band emits every other part after it.
 PERFORMER_PART = "performer"
 
+# The de-degenerated decode rule the M2 (DEL5) scoring uses (see the decoder
+# lever in reports/del5-m2-score.md). It is a general rule, not tuned to any
+# chart or stimulus: the structural and rhythmic decisions (which parts and
+# voices play, hold-vs-note, velocity and microtiming) are sampled from the
+# model's own grammar-restricted distribution -- seeded, so a fixed seed
+# reproduces the decode exactly -- rather than collapsed to the argmax, which
+# drove the degenerate groove; the harmonically decisive pitch is still taken
+# greedily so the chart harmony the grammar does not itself constrain is held
+# (DEL5 criterion 1 stays a control); and every accompaniment part is kept above
+# a minimum onset density so no part (the melodic voice in particular) is left
+# near-silent.
+DECODE_TEMPERATURE = 1.0
+DECODE_TOP_K = 0  # 0 selects from the full grammar-restricted distribution
+DECODE_SAMPLE_PITCH = False
+DECODE_MIN_ONSETS_PER_BAR = 1.0
+
 # Registers (MIDI note floors) the stub places each part in.
 _BASS_FLOOR = 36
 _PIANO_FLOOR = 55
@@ -201,10 +217,20 @@ class TrainedBand:
     the given performer's ``PART`` block -- and asks the model only for the
     accompaniment: which parts play at a tick, which voices, and each voice's
     event (hold, or a note's pitch, velocity bin and microtiming). A
-    grammar-constrained greedy decode restricts the model's logits to the tokens
-    the layout allows at each point, so the generated stream is always
-    well-formed and decodes to grid-valid notes. :meth:`accompany_chart` returns
-    only the accompaniment parts (the performer is dropped).
+    grammar-constrained decode restricts the model's logits to the tokens the
+    layout allows at each point, so the generated stream is always well-formed
+    and decodes to grid-valid notes. :meth:`accompany_chart` returns only the
+    accompaniment parts (the performer is dropped).
+
+    The decode defaults to the de-degenerated rule the M2 (DEL5) scoring uses
+    (:data:`DECODE_TEMPERATURE` and the constants beside it): the structural and
+    rhythmic choices are sampled from the model's grammar-restricted distribution
+    (``greedy=False``, seeded by ``seed`` so a fixed seed reproduces the decode),
+    the pitch is still taken greedily unless ``sample_pitch`` is set so the chart
+    harmony is held, and ``min_onsets_per_bar`` keeps every accompaniment part
+    above a minimum onset density so no part collapses to near-silence. Setting
+    ``greedy=True`` selects the original argmax decode for comparison; the floor
+    applies in either mode (set ``min_onsets_per_bar=0`` to disable it).
 
     Decoding runs the model through its cached rotary sliding window
     (:meth:`~accompanist.model.CausalModel.forward_cached`), one token at a time,
@@ -225,8 +251,11 @@ class TrainedBand:
         context_window: int | None = None,
         part_names: tuple[str, ...] | None = None,
         max_bars: int = 64,
-        greedy: bool = True,
-        temperature: float = 1.0,
+        greedy: bool = False,
+        temperature: float = DECODE_TEMPERATURE,
+        top_k: int = DECODE_TOP_K,
+        sample_pitch: bool = DECODE_SAMPLE_PITCH,
+        min_onsets_per_bar: float = DECODE_MIN_ONSETS_PER_BAR,
         seed: int = 0,
     ) -> None:
         self.net = net
@@ -242,10 +271,28 @@ class TrainedBand:
         self.max_bars = max(1, int(max_bars))
         self.greedy = greedy
         self.temperature = temperature
+        self.top_k = int(top_k)
+        self.sample_pitch = bool(sample_pitch)
+        self.min_onsets_per_bar = float(min_onsets_per_bar)
         self.seed = seed
         self._vocab = Vocabulary(config)
         self._tokenizer = Tokenizer(config)
         self._ids = _type_to_ids(self._vocab)
+
+    @property
+    def floor_gap(self) -> int:
+        """Max ticks a part may stay silent before the density floor forces a note.
+
+        One onset per ``min_onsets_per_bar`` of a bar, expressed in grid steps; 0
+        when the floor is disabled. Read as a property so changing
+        ``min_onsets_per_bar`` after construction (as the eval entry point may)
+        takes effect.
+        """
+        import math
+
+        if self.min_onsets_per_bar <= 0:
+            return 0
+        return max(1, math.ceil(self.config.steps_per_bar / self.min_onsets_per_bar))
 
     def accompany_chart(
         self,
@@ -256,9 +303,24 @@ class TrainedBand:
         tokens = self._decode_stream(chart, performer or [])
         score = self._tokenizer.decode_parts(tokens)
         parts = {
-            name: notes for name, notes in score.parts.items() if name != PERFORMER_PART
+            name: [self._clamp_onset(n) for n in notes]
+            for name, notes in score.parts.items()
+            if name != PERFORMER_PART
         }
         return MultiPartScore(parts=parts, chords=score.chords, choruses=score.choruses)
+
+    @staticmethod
+    def _clamp_onset(note: Note) -> Note:
+        """Keep onsets non-negative.
+
+        A sampled early-anticipation microtiming on the very first grid tick can
+        push a note's realized start below zero; a real-time accompanist cannot
+        play before the start, so such an onset is pinned to time zero (its end,
+        at least one step later, is unaffected).
+        """
+        if note.start < 0.0:
+            return replace(note, start=0.0)
+        return note
 
     def _decode_stream(self, chart: ExpectedChart, performer: list[Note]) -> list[Token]:
         import torch
@@ -276,8 +338,9 @@ class TrainedBand:
         cache = self.net.new_cache(window=self.context_window)
         tokens: list[Token] = []
         state = {"logits": None}
+        sampling = not self.greedy
         generator = None
-        if not self.greedy:
+        if sampling:
             generator = torch.Generator().manual_seed(self.seed)
 
         def feed(token_id: int) -> None:
@@ -289,31 +352,56 @@ class TrainedBand:
             tokens.append(token)
             feed(vocab.id_of(token))
 
-        def pick(allowed: list[int]) -> int:
-            """Choose an id from the current logits without emitting it."""
+        def pick(allowed: list[int], sample: bool) -> int:
+            """Choose an id from the current logits without emitting it.
+
+            ``sample`` false takes the argmax (greedy); true samples from the
+            temperature-scaled, optionally top-k-restricted softmax of the allowed
+            logits, using the seeded generator so the choice is reproducible.
+            """
             logits = state["logits"]
             allowed_tensor = torch.tensor(allowed, dtype=torch.long)
             sub = logits.index_select(0, allowed_tensor)
-            if self.greedy:
+            if not sample:
                 return allowed[int(torch.argmax(sub))]
-            probs = torch.softmax(sub / max(self.temperature, 1e-6), dim=-1)
+            temp = max(self.temperature, 1e-6)
+            if self.top_k and 0 < self.top_k < len(allowed):
+                top_values, top_idx = torch.topk(sub, self.top_k)
+                probs = torch.softmax(top_values / temp, dim=-1)
+                choice = int(top_idx[int(torch.multinomial(probs, 1, generator=generator))])
+                return allowed[choice]
+            probs = torch.softmax(sub / temp, dim=-1)
             return allowed[int(torch.multinomial(probs, 1, generator=generator))]
 
         def commit(token_id: int) -> None:
             tokens.append(vocab.token_of(token_id))
             feed(token_id)
 
-        def choose(allowed: list[int]) -> int:
-            token_id = pick(allowed)
+        def choose(allowed: list[int], sample: bool) -> int:
+            token_id = pick(allowed, sample)
             commit(token_id)
             return token_id
 
-        def emit_event() -> None:
-            eid = choose([ids["hold"], ids["note"]])
-            if eid == ids["note"]:
-                choose(ids[TokenType.PITCH])
-                choose(ids[TokenType.VELOCITY])
-                choose(ids[TokenType.MICRO])
+        def emit_event(force_note: bool) -> bool:
+            """Emit one voice's event; force a note when the density floor bites.
+
+            Returns whether a note (an onset) was emitted, so the caller can keep
+            the per-part density floor. The harmonic pitch is greedy unless
+            ``sample_pitch`` is set; velocity and microtiming follow the decode
+            mode.
+            """
+            if force_note:
+                commit(ids["note"])
+                is_note = True
+            else:
+                is_note = choose([ids["hold"], ids["note"]], sampling) == ids["note"]
+            if is_note:
+                choose(ids[TokenType.PITCH], sampling and self.sample_pitch)
+                choose(ids[TokenType.VELOCITY], sampling)
+                choose(ids[TokenType.MICRO], sampling)
+            return is_note
+
+        last_onset: dict[str, int | None] = {p: None for p in self.accompaniment_parts}
 
         self.net.eval()
         with torch.no_grad():
@@ -336,20 +424,45 @@ class TrainedBand:
                             emit(tok)
                     end_id = self._end_signal_id(bar, p, num_bars, spbar)
                     self._decode_band_region(
-                        num_voices, end_id, vocab, pick, commit, choose, emit_event
+                        step,
+                        num_voices,
+                        end_id,
+                        vocab,
+                        sampling,
+                        pick,
+                        commit,
+                        choose,
+                        emit_event,
+                        last_onset,
                     )
         return tokens
 
     def _decode_band_region(
-        self, num_voices, end_id, vocab, pick, commit, choose, emit_event
+        self,
+        step,
+        num_voices,
+        end_id,
+        vocab,
+        sampling,
+        pick,
+        commit,
+        choose,
+        emit_event,
+        last_onset,
     ) -> None:
         """Let the model generate one tick's accompaniment PART blocks.
 
         The model chooses, token by token under the layout grammar, which of the
         remaining accompaniment parts play (in the fixed order), which voices each
         plays, and each voice's event; the ``end_id`` option ends the tick and is
-        not itself emitted (the next scaffold token, which equals it, follows). A
-        token budget bounds a pathological run so decoding always terminates.
+        not itself emitted (the next scaffold token, which equals it, follows).
+
+        The per-part minimum-density floor keeps a part that has been silent for a
+        whole bar from being skipped again: while such a part is still unplayed at
+        this tick, ending the tick is disallowed and the part's first event is
+        forced to a note, so no part (the melodic voice, last in the order, in
+        particular) collapses to near-silence. A token budget bounds a
+        pathological run so decoding always terminates.
         """
         part_id = {
             name: vocab.id_of(Token(TokenType.PART, name))
@@ -361,6 +474,13 @@ class TrainedBand:
         current_part: str | None = None
         voices_used: set[int] = set()
         budget = (len(self.accompaniment_parts) + 1) * num_voices * 6 + 8
+        gap = self.floor_gap
+
+        def overdue(name: str) -> bool:
+            if not gap:
+                return False
+            last = last_onset[name]
+            return last is None or step - last >= gap
 
         def start_part(name: str) -> None:
             nonlocal current_part, voices_used, remaining
@@ -368,20 +488,23 @@ class TrainedBand:
             current_part = name
             voices_used = set()
             # A part is emit-only-sounding, so it always has at least one voice.
-            vpick = choose([voice_id[v] for v in range(num_voices)])
+            vpick = choose([voice_id[v] for v in range(num_voices)], sampling)
             voices_used.add(vocab.token_of(vpick).value)
-            emit_event()
+            if emit_event(overdue(name)):
+                last_onset[name] = step
 
         for _ in range(budget):
+            pending = any(overdue(n) for n in remaining)
             if current_part is None:
-                allowed = [part_id[n] for n in remaining] + [end_id]
+                allowed = [part_id[n] for n in remaining]
+                if not pending:
+                    allowed = allowed + [end_id]
             else:
-                allowed = (
-                    [voice_id[v] for v in range(num_voices) if v not in voices_used]
-                    + [part_id[n] for n in remaining]
-                    + [end_id]
-                )
-            chosen = pick(allowed)
+                allowed = [voice_id[v] for v in range(num_voices) if v not in voices_used]
+                allowed += [part_id[n] for n in remaining]
+                if not pending:
+                    allowed.append(end_id)
+            chosen = pick(allowed, sampling)
             if chosen == end_id:
                 return
             commit(chosen)
@@ -389,7 +512,8 @@ class TrainedBand:
                 start_part(id_to_part[chosen])
             else:
                 voices_used.add(vocab.token_of(chosen).value)
-                emit_event()
+                if emit_event(False) and current_part is not None:
+                    last_onset[current_part] = step
 
     def _end_signal_id(self, bar: int, position: int, num_bars: int, spbar: int) -> int:
         """Id of the structural token that ends this tick's band region.
