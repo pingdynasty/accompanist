@@ -158,6 +158,10 @@ def main(argv: list[str] | None = None) -> int:
         help="re-align/re-measure from saved transcriptions (no audio, no models, CPU-only)",
     )
     parser.add_argument("--onset-tol", type=float, default=0.05)
+    parser.add_argument(
+        "--max-minutes", type=float, default=None,
+        help="stop starting new tracks after this wall-clock budget (resumable)",
+    )
     args = parser.parse_args(argv)
     if not args.data_dir:
         raise SystemExit("set DATA_DIR or pass --data-dir")
@@ -207,6 +211,8 @@ def main(argv: list[str] | None = None) -> int:
         tracks = tracks[: args.limit]
 
     summary: list[dict] = []
+    run_start = time.time()
+    budget_s = args.max_minutes * 60 if args.max_minutes else None
     for idx, track in enumerate(tracks, 1):
         stem = A.track_stem(track)
         metrics_path = metrics_dir / f"{stem}.json"
@@ -214,6 +220,10 @@ def main(argv: list[str] | None = None) -> int:
             summary.append(json.loads(metrics_path.read_text()))
             print(f"[{idx}/{len(tracks)}] skip (done) {track.file}")
             continue
+        if budget_s is not None and time.time() - run_start > budget_s:
+            print(f"[{idx}/{len(tracks)}] time budget reached, stopping "
+                  f"(resume to continue)", flush=True)
+            break
 
         path = A.audio_path(data_dir, track)
         t0 = time.time()

@@ -197,6 +197,20 @@ def resolve_dataset_holdout(records: list[dict], holdout_path: Path | None) -> f
     return resolve_holdout(titles, groups)
 
 
+def _default_holdout_path(data_dir: Path) -> str | None:
+    """The FiloBass-verified holdout list: the ``$DATA_DIR`` copy, else the
+    operator's read-only reports copy (the transcriber's own source)."""
+    candidates = [
+        data_dir / "aebersold" / "filobass_verified.json",
+        Path.home() / "devel" / "jazz-10km" / "operator-reports"
+        / "aebersold" / "filobass_verified.json",
+    ]
+    for path in candidates:
+        if path.is_file():
+            return str(path)
+    return None
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", default=os.environ.get("DATA_DIR"))
@@ -258,9 +272,7 @@ def main(argv: list[str] | None = None) -> int:
 
     holdout_path = args.holdout
     if holdout_path is None:
-        default = data_dir / "aebersold" / "filobass_verified.json"
-        if default.is_file():
-            holdout_path = str(default)
+        holdout_path = _default_holdout_path(data_dir)
     holdout = resolve_dataset_holdout(records, Path(holdout_path) if holdout_path else None)
 
     summary = write_band_dataset(out, pairs, config, seed=args.seed, holdout=holdout)
