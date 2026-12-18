@@ -718,7 +718,7 @@ class ChartAlignment:
 
     ``anchor_bar`` is the index of the detected downbeat taken as the first bar
     of chorus 1: detected downbeats before it are the count-in/intro and carry
-    no chart label (see :func:`find_anchor_downbeat`).
+    no chart label (see :func:`anchor_chart_phase`).
     """
 
     bar_labels: list[str | None]
@@ -746,7 +746,7 @@ def align_chart(
     """Align a derived chart to the detected downbeats.
 
     Chorus 1 opens at the detected downbeat ``anchor_bar`` (the first musically
-    strong downbeat from :func:`find_anchor_downbeat`, default 0), so the
+    strong downbeat from :func:`anchor_chart_phase`, default 0), so the
     count-in/intro downbeats before it carry no chart label. From the anchor on,
     each detected downbeat opens a bar and the chart's one-chorus progression is
     repeated across the bars and labelled per bar. The returned alignment also
