@@ -3,6 +3,7 @@ name = "accompanist"
 version = "0.0.0"
 description = "Real-time improvising MIDI accompanist"
 requires-python = ">=3.11"
+license = {text = "GPL-3.0-or-later"}
 
 [build-system]
 requires = ["setuptools>=68"]
