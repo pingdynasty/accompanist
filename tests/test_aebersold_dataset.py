@@ -145,6 +145,132 @@ def test_minor_blues_not_upgraded(tmp_path: Path):
 
 
 # ---------------------------------------------------------------------------
+# Lead-sheet matching for the tune-specific tracks (JHT / MMA-songs).
+# ---------------------------------------------------------------------------
+def test_leadsheet_symbol_to_canonical_translates_operators():
+    f = charts.leadsheet_symbol_to_canonical
+    # JHT leadsheet operators.
+    assert f("C^7") == "Cmaj7"
+    assert f("G^") == "Gmaj"
+    assert f("B%7") == "Bm7b5"
+    assert f("Eo7") == "Edim7"
+    assert f("Co") == "Cdim"
+    assert f("Dm^7") == "Dmmaj7"
+    assert f("C+") == "Caug"
+    assert f("A-7") == "Am7"
+    # MMA major, and plain passthrough.
+    assert f("BbM7") == "Bbmaj7"
+    assert f("F7") == "F7"
+    assert f("Dm7") == "Dm7"
+    assert f("Gsus") == "Gsus"
+    # Slash bass is dropped; a bare root keeps its empty quality; junk is None.
+    assert f("C7/E") == "C7"
+    assert f("Ab") == "Ab"
+    assert f("") is None
+    assert f("N.C.") is None
+
+
+def test_leadsheet_symbols_parse_to_chord_tones():
+    from accompanist import aebersold as A
+
+    # Every translated symbol must parse to pitch classes and a band label so
+    # the aligned chart judges chord tones and emits valid CHORD tokens.
+    for raw in ("C^7", "B%7", "Eo7", "Dm^7", "C+", "A-7", "BbM7", "F7", "Dm7"):
+        canon = charts.leadsheet_symbol_to_canonical(raw)
+        assert A.chord_to_pitch_classes(canon) is not None, raw
+        assert A.to_band_chord_label(canon) is not None, raw
+
+
+def test_leadsheet_bars_to_cells_sustain_and_subbar():
+    # A held chord is one label; a half-bar change is a two-label cell; a chord
+    # that sustains into the next bar carries across.
+    onsets = [(0, 1, "Dm7"), (1, 1, "Dm7"), (1, 3, "G7"), (3, 1, "Cmaj7")]
+    cells = charts.leadsheet_bars_to_cells(onsets, 4, 4)
+    assert cells == ["Dm7", ["Dm7", "G7"], "G7", "Cmaj7"]
+
+
+def test_leadsheet_bars_to_cells_quarter_bar_and_empty_lead():
+    # Four distinct beats -> four sub-cells; a bar before the first onset is None.
+    onsets = [(1, 1, "C7"), (1, 2, "F7"), (1, 3, "G7"), (1, 4, "A7")]
+    cells = charts.leadsheet_bars_to_cells(onsets, 2, 4)
+    assert cells == [None, ["C7", "F7", "G7", "A7"]]
+
+
+def test_leadsheet_bars_to_cells_non_four_meter_single_cell():
+    # A 3/4 tune collapses each bar to its downbeat chord (no odd-meter sub-bar).
+    onsets = [(0, 1, "G7"), (0, 3, "C7"), (1, 1, "G7")]
+    cells = charts.leadsheet_bars_to_cells(onsets, 2, 3)
+    assert cells == ["G7", "G7"]
+
+
+def _leadsheet_index():
+    # A tiny stand-in for load_leadsheet_index: one tune, two sub-bar bars.
+    return {
+        "satin doll": charts._leadsheet_entry(
+            "jht", "Satin Doll", "C", 2, [["Dm7", "G7"], ["Em7", "A7"]]
+        )
+    }
+
+
+def test_match_leadsheet_chart_resolves_and_skips_on_miss():
+    base = charts.TrackChart(
+        aebersold_file="vol_054/08 - Satin Doll.mp3", volume=54, volume_title="MV",
+        tune="Satin Doll", source="volume_form", form=None, key=None, key_pc=None,
+        tempo=None, bars_per_chorus=None, status="unresolved", note="",
+    )
+    out = charts.match_leadsheet_chart(base, _leadsheet_index())
+    assert out is not None and out.status == "resolved"
+    assert out.form == "leadsheet" and out.bars_per_chorus == 2
+    assert out.chart["bars"] == [["Dm7", "G7"], ["Em7", "A7"]]
+    assert out.chart["leadsheet_source"] == "jht"
+
+    miss = charts.TrackChart(
+        aebersold_file="x", volume=88, volume_title="", tune="Lame Duck",
+        source="volume_form", form=None, key=None, key_pc=None, tempo=None,
+        bars_per_chorus=None, status="unresolved", note="",
+    )
+    assert charts.match_leadsheet_chart(miss, _leadsheet_index()) is None
+
+
+def test_build_tier1_chart_uses_leadsheet_index(tmp_path: Path):
+    track = _trk(54, "vol_054/08 - Satin Doll.mp3")
+    # Without an index the tune-specific track stays unresolved; with one it is
+    # charted from the lead sheet and keeps its own harmonic rhythm (no upgrade).
+    assert charts.build_tier1_chart(track, tmp_path).status == "unresolved"
+    c = charts.build_tier1_chart(track, tmp_path, _leadsheet_index())
+    assert c.status == "resolved" and c.form == "leadsheet"
+    assert "upgraded" not in c.source
+    assert c.chart["bars"] == [["Dm7", "G7"], ["Em7", "A7"]]
+
+
+def test_leadsheet_matched_chart_encodes_to_band_tokens(tmp_path: Path):
+    # A lead-sheet-matched chart drives the full align -> score -> encode path to
+    # valid band tokens on a synthetic transcription (the production dataset path).
+    from accompanist import aebersold as A
+    from accompanist.duet import band_tokenizer_config
+
+    chart_doc = {
+        "status": "resolved", "tune": "Satin Doll", "form": "leadsheet",
+        "key": "C", "bars_per_chorus": 2,
+        "chart": {"cycling": False, "bars": [["Dm7", "G7"], ["Em7", "A7"]],
+                  "leadsheet_source": "jht", "leadsheet_title": "Satin Doll"},
+    }
+    n_bars = 8
+    beats = [0.5 * i for i in range(n_bars * 4 + 4)]
+    downbeats = [2.0 * i for i in range(n_bars)]
+    bass = [A.TNote(pitch=50, onset=2.0 * i + 0.01, offset=2.0 * i + 0.5)
+            for i in range(n_bars)]
+    config = band_tokenizer_config()
+    conf = A.anchor_chart_phase_detail(chart_doc, downbeats, beats, bass, [])
+    alignment = A.align_chart(chart_doc, downbeats, beats, anchor_bar=conf.anchor)
+    score, _ = A.build_score(bass, [], beats, alignment, config=config)
+    ids = Tokenizer(config).encode_parts_ids(score)
+    assert ids
+    # The mid-bar chord change emits more than one distinct chord in the stream.
+    assert len(score.chords) >= 2
+
+
+# ---------------------------------------------------------------------------
 # Dataset assembly + quality gate.
 # ---------------------------------------------------------------------------
 def _setup_derived(tmp_path: Path):
