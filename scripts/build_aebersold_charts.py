@@ -256,7 +256,9 @@ def _book_ocr(data_dir: Path, volume: int) -> str:
 
 def _tune_from_file(file: str) -> str:
     stem = Path(file).stem
-    stem = re.sub(r"^\d+[-.\s]+", "", stem)
+    # Strip a leading track index, including the tier-2 multi-part form
+    # ("25.1.03 - Title", "27.02 - Title") as well as the plain "03 - Title".
+    stem = re.sub(r"^\d+(?:\.\d+)*[-.\s]+", "", stem)
     return stem.replace("_", " ").strip()
 
 
@@ -843,8 +845,11 @@ def main(argv: list[str] | None = None) -> int:
         help="output dir (default: <data-dir>/aebersold/derived/charts)",
     )
     parser.add_argument(
-        "--tier", type=int, default=0, choices=[0, 1],
-        help="which manifest tier to build charts for (default 0)",
+        "--tier", type=int, default=0, choices=[0, 1, 2],
+        help="which manifest tier to build charts for (default 0). Tiers 1 and 2 "
+             "both chart from the volume form/key rules with a JHT/MMA-songs "
+             "lead-sheet fallback; tier 2 is the standards outside the tier-1 "
+             "volumes whose tune has a lead sheet",
     )
     args = parser.parse_args(argv)
     if not args.data_dir:

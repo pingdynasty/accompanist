@@ -51,6 +51,26 @@ def test_title_form_keywords():
     assert charts._title_form("Freddie Freeloader") is None
 
 
+def test_tune_from_file_strips_multipart_index():
+    # Tier-2 filenames carry a multi-part "vol.disc.track" index; it is stripped
+    # so the tune matches a lead sheet. Plain "NN - Title" still works, and a
+    # title that merely starts with a word is left alone.
+    assert charts._tune_from_file("vol_025/25.1.03 - My Foolish Heart.mp3") == "My Foolish Heart"
+    assert charts._tune_from_file("vol_025/25.2.02 - Summertime.mp3") == "Summertime"
+    assert charts._tune_from_file("vol_027/27.04 - Naima.mp3") == "Naima"
+    assert charts._tune_from_file("vol_047/01 - Bb Rhytm.mp3") == "Bb Rhytm"
+    assert charts._tune_from_file("vol_050/02 - Freddie Freeloader.mp3") == "Freddie Freeloader"
+
+
+def test_dataset_tune_from_stem_matches_chart_builder():
+    # The dataset builder's fallback tune extractor agrees with the chart
+    # builder's on the tier-2 multi-part index, so the split group is consistent.
+    class _T:
+        file = "vol_025/25.1.03 - My Foolish Heart.mp3"
+
+    assert dataset._tune_from_stem(_T()) == charts._tune_from_file(_T().file)
+
+
 def _trk(volume, file, why=None):
     return {"volume": volume, "file": file, "why": why or [], "volume_title": ""}
 
@@ -389,6 +409,81 @@ def test_main_writes_split_dataset_and_quality_manifest(tmp_path: Path):
     assert "included" in statuses and "excluded" in statuses
 
     # Every written split is readable with the band tokenizer meta.
+    for split in SPLITS:
+        if (out / split / "meta.json").is_file():
+            read_dataset(out / split)
+
+
+def test_default_out_dir_is_tier_aware(tmp_path: Path):
+    derived = tmp_path / "aebersold" / "derived"
+    # Tier 1 keeps the canonical path; other tiers get their own dir so a
+    # tier-2 build never overwrites the tier-1 dataset.
+    assert dataset.default_out_dir(derived, 1) == derived / "dataset"
+    assert dataset.default_out_dir(derived, 2) == derived / "dataset_tier2"
+    assert dataset.default_out_dir(derived, 0) == derived / "dataset_tier0"
+
+
+def _setup_derived_tier2(tmp_path: Path):
+    """A tiny tier-2 manifest, lead-sheet chart and transcription under tmp."""
+    from accompanist import aebersold as A
+
+    aeb = tmp_path / "aebersold"
+    (aeb / "derived" / "charts").mkdir(parents=True, exist_ok=True)
+    (aeb / "derived" / "transcriptions").mkdir(parents=True, exist_ok=True)
+    manifest = {"tracks": [
+        {"volume": 7, "volume_title": "Miles Davis", "file": "vol_007/02 - Four.mp3",
+         "stereo_layout": "split", "seconds": 60.0, "tiers": [2],
+         "why": ["chart:jht"]},
+    ]}
+    (aeb / "manifest.json").write_text(json.dumps(manifest))
+
+    track = A.load_tracks(tmp_path, 2)[0]
+    # A resolved lead-sheet-matched chart (tier-2's path): a one-chord C7 bar the
+    # bass states cleanly, so chord-tone agreement clears the gate.
+    chart = {
+        "status": "resolved", "tune": "Four", "form": "leadsheet", "key": "C",
+        "bars_per_chorus": 1,
+        "chart": {"cycling": False, "bars": ["C7"],
+                  "leadsheet_source": "jht", "leadsheet_title": "Four"},
+    }
+    (aeb / "derived" / "charts" / f"{A.track_stem(track)}.json").write_text(
+        json.dumps(chart)
+    )
+    n_bars = 30
+    beats = [0.5 * i for i in range(n_bars * 4 + 4)]
+    downbeats = [2.0 * i for i in range(n_bars)]
+    bass = [{"pitch": 48, "onset": 2.0 * i + 0.01, "offset": 2.0 * i + 0.5,
+             "velocity": 80, "confidence": 0.9} for i in range(n_bars)]
+    (aeb / "derived" / "transcriptions" / f"{A.track_stem(track)}.json").write_text(
+        json.dumps({"stem": A.track_stem(track), "beats_s": beats,
+                    "downbeats_s": downbeats, "bass": bass, "piano": []})
+    )
+    return track
+
+
+def test_main_tier2_writes_separate_dataset_dir(tmp_path: Path):
+    from accompanist.dataset import read_dataset
+    from accompanist.splits import SPLITS
+
+    _setup_derived_tier2(tmp_path)
+    derived = tmp_path / "aebersold" / "derived"
+    rc = dataset.main([
+        "--data-dir", str(tmp_path), "--tier", "2",
+        "--min-len", "4", "--min-judged", "5",
+    ])
+    assert rc == 0
+
+    # Tier 2 lands in its own dir; the tier-1 dataset dir is left untouched.
+    out = derived / "dataset_tier2"
+    assert out.is_dir()
+    assert not (derived / "dataset").exists()
+
+    summary = json.loads((out / "summary.json").read_text())
+    assert summary["tier"] == 2
+    assert summary["coverage"]["transcribed"] == 1
+    assert summary["coverage"]["included"] == 1
+    assert summary["totals"]["real_pairs"] == 1
+
     for split in SPLITS:
         if (out / split / "meta.json").is_file():
             read_dataset(out / split)
