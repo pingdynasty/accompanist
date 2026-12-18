@@ -848,6 +848,7 @@ def _provenance(
     n_keys: int,
     coverage: dict,
     real_pairs: RealPairStats | None = None,
+    decode: dict | None = None,
 ) -> dict:
     present = sorted(
         {src.get("name", key) for key, src in reference.get("sources", {}).items()}
@@ -886,6 +887,8 @@ def _provenance(
             "numbers must be reported separately and never counted as DEL5 progress."
         ),
     }
+    if decode is not None:
+        prov["decode"] = decode
     if real_pairs is not None:
         prov["real_pairs"] = {
             "dataset": real_pairs.dataset_path,
@@ -920,6 +923,8 @@ def evaluate_m2_checkpoint(
     real_pairs_path: str | Path | None = None,
     filobass_charts_path: str | Path | None = None,
     max_decode_bars: int | None = None,
+    decode_seed: int = 0,
+    greedy_decode: bool = False,
 ) -> M2EvaluationResult:
     """Evaluate one M2 band checkpoint and write the three-group report.
 
@@ -936,6 +941,12 @@ def evaluate_m2_checkpoint(
     representative sample across progression types and keys is chosen through
     ``chart_names``/``key_pcs``.
 
+    The band decode is the de-degenerated rule (seeded sampling of the structural
+    and rhythmic choices with a per-part onset-density floor; pitch greedy). It is
+    reproducible: ``decode_seed`` fixes the sampling, and the seed and decode
+    parameters are recorded in the report and metrics. ``greedy_decode`` selects
+    the original argmax decode instead, for a before/after comparison.
+
     When ``real_pairs_path`` points at a real-source stage_c test subset, the real
     rhythm-section ranges are measured from it (FiloBass/JazzSAMBA/Groove) and the
     band's per-part output is compared against those real ranges in a separate
@@ -950,6 +961,27 @@ def evaluate_m2_checkpoint(
 
     if max_decode_bars is not None and hasattr(ckpt.model, "max_bars"):
         ckpt.model.max_bars = max(1, int(max_decode_bars))
+    decode_info: dict | None = None
+    if hasattr(ckpt.model, "greedy"):
+        model = ckpt.model
+        if greedy_decode:
+            model.greedy = True
+        model.seed = int(decode_seed)
+        decode_info = {
+            "mode": "greedy" if model.greedy else "sampling",
+            "seed": int(model.seed),
+            "temperature": float(getattr(model, "temperature", 1.0)),
+            "top_k": int(getattr(model, "top_k", 0)),
+            "sample_pitch": bool(getattr(model, "sample_pitch", False)),
+            "min_onsets_per_bar": float(getattr(model, "min_onsets_per_bar", 0.0)),
+            "note": (
+                "Band decode rule: structural/rhythmic choices sampled from the "
+                "model's grammar-restricted distribution (seeded), pitch greedy "
+                "unless sample_pitch, and a per-part minimum onset-density floor; "
+                "a fixed seed reproduces the decode. Greedy mode is the original "
+                "argmax decode, for comparison."
+            ),
+        }
 
     expectations = standard_chart_expectations(chart_names, key_pcs, choruses)
     units: list[tuple[ExpectedChart, MultiPartScore]] = []
@@ -975,7 +1007,9 @@ def evaluate_m2_checkpoint(
 
     names_used = sorted({c.name for c in expectations})
     n_keys = len({c.key_pc for c in expectations})
-    provenance = _provenance(reference, choruses, names_used, n_keys, coverage, real_pairs)
+    provenance = _provenance(
+        reference, choruses, names_used, n_keys, coverage, real_pairs, decode_info
+    )
 
     run_id = f"{ckpt.name}-{datetime.now(UTC).strftime('%Y%m%d-%H%M%S-%f')}"
     record = RunRecord(
@@ -1120,6 +1154,13 @@ def render_m2_report(
     lines.append(f"- Reference sources present: {present}")
     missing = ", ".join(provenance["del5_rhythm_sources_missing"]) or "none"
     lines.append(f"- DEL5 rhythm sources not found (missing-source rule): {missing}")
+    if "decode" in provenance:
+        d = provenance["decode"]
+        lines.append(
+            f"- Band decode: {d['mode']} (seed {d['seed']}, temperature "
+            f"{d['temperature']:g}, top_k {d['top_k']}, sample_pitch "
+            f"{d['sample_pitch']}, min_onsets_per_bar {d['min_onsets_per_bar']:g})."
+        )
     lines.append(f"- {provenance['synthetic_only_note']}")
     if "real_pairs" in provenance:
         rp = provenance["real_pairs"]
