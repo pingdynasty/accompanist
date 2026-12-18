@@ -27,6 +27,18 @@ audio = [
     "onnxruntime>=1.16",
 ]
 
+# ONNX export and inference path for the trained models (accompanist.onnx_export,
+# accompanist.onnx_infer, scripts/export_onnx.py; DEL8). torch.onnx.export writes
+# the graph through the `onnx` package and the inference adapter runs it through
+# `onnxruntime`. Like the audio group this is a record of what the feature imports,
+# not something the out-of-band venv installs from here; the venv already carries
+# both. The core library and the gate exercise this group (the export equivalence
+# tests), so it is listed separately from the audio toolchain.
+export = [
+    "onnx>=1.16",
+    "onnxruntime>=1.16",
+]
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
