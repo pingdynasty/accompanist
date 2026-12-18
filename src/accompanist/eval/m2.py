@@ -43,6 +43,7 @@ from accompanist.tokenizer import MultiPartScore, Tokenizer, TokenizerConfig
 
 from .band import BandAccompanist, load_band_checkpoint
 from .metrics import Chart, model_free_metrics
+from .real_harmony import HARMONIC_METRIC, filobass_harmonic_agreement
 from .reference import load_reference, summarize
 from .report import RunRecord, append_history, load_history
 from .responsiveness import (
@@ -465,6 +466,15 @@ class RealPairStats:
     by kind exactly as it does the committed reference. These are real numbers and
     are reported separately: they are never mixed with the stub band's output or
     with synthetic-chart numbers.
+
+    The aligned real stems carry no chord track, so their harmonic (chord-tone)
+    agreement cannot be measured directly. When a charted real subset is supplied
+    (FiloBass MusicXML), its bass harmonic agreement is folded in as a
+    ``chord_tone_rate`` range on the charted source's harmonic part, so the real
+    harmonic-agreement reference exists. ``harmonic_sources`` names the sources a
+    harmonic range came from and ``groove_only_sources`` those that contribute
+    groove statistics only (for example Groove drums, which have no harmony), per
+    the DEL5 missing-source/available-ranges rule.
     """
 
     dataset_path: str
@@ -475,6 +485,9 @@ class RealPairStats:
     skipped_synthetic: int
     by_source: dict
     reference: dict
+    harmonic_sources: list[str] = field(default_factory=list)
+    groove_only_sources: list[str] = field(default_factory=list)
+    harmonic: dict = field(default_factory=dict)
 
 
 def _real_chart_fn(chords: dict[int, str], config: TokenizerConfig) -> Chart:
@@ -511,7 +524,27 @@ def _read_real_pair_records(path: Path) -> list[dict]:
     return out
 
 
-def real_pair_statistics(dataset_path: str | Path) -> RealPairStats:
+def _match_source_key(collected: dict, source: str) -> str:
+    """The existing collected source key matching ``source`` (case-insensitive).
+
+    So a charted harmonic range folds into the same source the dataset already
+    carries (for example dataset ``"filobass"`` and charted ``"filobass"``),
+    rather than splitting one real source across two keys. Returns ``source``
+    unchanged when nothing matches.
+    """
+    lower = source.lower()
+    for key in collected:
+        if key.lower() == lower:
+            return key
+    return source
+
+
+def real_pair_statistics(
+    dataset_path: str | Path,
+    *,
+    filobass_charts_path: str | Path | None = None,
+    filobass_limit: int | None = None,
+) -> RealPairStats:
     """Measure the real rhythm-section ranges over a real-pair test subset.
 
     Reads the real-source stage_c test split (an ``accompanist-idseq-v1``
@@ -519,10 +552,16 @@ def real_pair_statistics(dataset_path: str | Path) -> RealPairStats:
     synthetic flag), keeps only the real pairs, decodes each to its parts, and
     summarises each part's chord-tone agreement and groove/timing statistics per
     source into mean-and-range entries. Harmonic agreement is scored against each
-    sequence's own embedded chord track (the real key labels are not stored, so
-    in-key rate is not computed). The result carries both the per-source tables
-    (what the real players do) and a reference-shaped map for comparing a band's
-    output against these ranges by kind.
+    sequence's own embedded chord track when it has one (the real key labels are
+    not stored, so in-key rate is not computed).
+
+    The aligned real stems carry no chord track, so when ``filobass_charts_path``
+    is given the FiloBass bass harmonic agreement is measured from its charted
+    MusicXML scores (:func:`accompanist.eval.real_harmony.filobass_harmonic_agreement`)
+    and folded in as a ``chord_tone_rate`` range on the FiloBass bass part, so the
+    real harmonic-agreement reference exists. The result carries both the
+    per-source tables (what the real players do) and a reference-shaped map for
+    comparing a band's output against these ranges by kind.
     """
     path = Path(dataset_path)
     dataset = read_dataset(path)
@@ -560,6 +599,23 @@ def real_pair_statistics(dataset_path: str | Path) -> RealPairStats:
                 if metric.applicable and metric.value is not None:
                     collected[source][part][name].append(metric.value)
 
+    # A charted real subset supplies the real harmonic-agreement range the aligned
+    # stems cannot. Fold its per-track chord-tone rates into the charted source's
+    # harmonic part so they summarise and compare like any other real range.
+    harmonic_detail: dict[str, dict] = {}
+    if filobass_charts_path is not None:
+        agreement = filobass_harmonic_agreement(filobass_charts_path, limit=filobass_limit)
+        if agreement.rates:
+            src_key = _match_source_key(collected, agreement.source)
+            collected[src_key][agreement.part][HARMONIC_METRIC].extend(agreement.rates)
+            harmonic_detail[src_key] = {
+                "part": agreement.part,
+                "tracks": agreement.tracks,
+                "judged_notes": agreement.judged_notes,
+                "data_dir": agreement.data_dir,
+                "rated_tracks": len(agreement.rates),
+            }
+
     by_source: dict[str, dict] = {}
     reference_sources: dict[str, dict] = {}
     for source, parts in collected.items():
@@ -578,8 +634,23 @@ def real_pair_statistics(dataset_path: str | Path) -> RealPairStats:
                 "metrics": summaries,
             }
 
+    # A source is present if it produced any statistics, from the dataset or from
+    # the charted harmonic subset (FiloBass is available even when only its charts
+    # are read). The DEL5 missing-source rule reports the rest.
     present_lower = {s.lower() for s in sequence_counts}
+    present_lower |= {s.lower() for s in harmonic_detail}
     missing = [s for s in REAL_PAIR_SOURCES if s.lower() not in present_lower]
+
+    harmonic_sources = sorted(
+        source
+        for source, parts in by_source.items()
+        if any(HARMONIC_METRIC in summaries for summaries in parts.values())
+    )
+    groove_only_sources = sorted(
+        source
+        for source, parts in by_source.items()
+        if all(HARMONIC_METRIC not in summaries for summaries in parts.values())
+    )
     reference = {"schema": "accompanist-real-pair-stats/v1", "sources": reference_sources}
 
     return RealPairStats(
@@ -591,6 +662,9 @@ def real_pair_statistics(dataset_path: str | Path) -> RealPairStats:
         skipped_synthetic=skipped_synthetic,
         by_source=by_source,
         reference=reference,
+        harmonic_sources=harmonic_sources,
+        groove_only_sources=groove_only_sources,
+        harmonic=harmonic_detail,
     )
 
 
@@ -702,11 +776,77 @@ def _headline_metrics(
     return flat
 
 
+def _decoded_bars(score: MultiPartScore, bpb: int) -> int:
+    """How many bars the band actually produced, from its forced chord markers.
+
+    The decoder emits a chord marker on every beat of every bar it decodes, so
+    the highest chord beat gives the number of bars realized -- which is capped
+    below the chart's full length when a trained band's ``max_bars`` bites.
+    """
+    beats = [int(b) for b in score.chords]
+    if not beats:
+        onsets = [n.start for notes in score.parts.values() for n in notes]
+        if not onsets:
+            return 0
+        return int(max(onsets)) // bpb + 1
+    return max(beats) // bpb + 1
+
+
+def _scan_coverage(
+    units: list[tuple[ExpectedChart, MultiPartScore]],
+    config: TokenizerConfig,
+    choruses: int,
+    max_decode_bars: int | None,
+) -> dict:
+    """Realized coverage of the form/chord-position scan.
+
+    Records, per progression type and overall, how many bars and choruses were
+    actually decoded and judged against how many were requested, so the report
+    states the representative sample honestly rather than claiming the full
+    ``choruses`` figure when a trained-band decode cap shortened it.
+    """
+    bpb = config.beats_per_bar
+    per_chart: dict[str, dict] = {}
+    decoded_total = requested_total = 0
+    for chart, score in units:
+        decoded = _decoded_bars(score, bpb)
+        requested = chart.bars_per_chorus * choruses
+        decoded_total += decoded
+        requested_total += requested
+        slot = per_chart.setdefault(
+            chart.name,
+            {
+                "keys": 0,
+                "bars_per_chorus": chart.bars_per_chorus,
+                "requested_choruses": choruses,
+                "decoded_bars_min": decoded,
+                "decoded_bars_max": decoded,
+            },
+        )
+        slot["keys"] += 1
+        slot["decoded_bars_min"] = min(slot["decoded_bars_min"], decoded)
+        slot["decoded_bars_max"] = max(slot["decoded_bars_max"], decoded)
+    for slot in per_chart.values():
+        bpc = slot["bars_per_chorus"]
+        slot["decoded_choruses_min"] = round(slot["decoded_bars_min"] / bpc, 3)
+        slot["decoded_choruses_max"] = round(slot["decoded_bars_max"] / bpc, 3)
+    return {
+        "requested_choruses_per_unit": choruses,
+        "max_decode_bars": max_decode_bars,
+        "units": len(units),
+        "decoded_bars_total": decoded_total,
+        "requested_bars_total": requested_total,
+        "fully_decoded": decoded_total >= requested_total,
+        "per_chart": per_chart,
+    }
+
+
 def _provenance(
     reference: dict,
     choruses: int,
     chart_names: list[str],
     n_keys: int,
+    coverage: dict,
     real_pairs: RealPairStats | None = None,
 ) -> dict:
     present = sorted(
@@ -717,11 +857,26 @@ def _provenance(
         for s in DEL5_RHYTHM_SOURCES
         if not any(s.lower() in name.lower() for name in present)
     ]
+    decoded_bars = coverage["decoded_bars_total"]
+    requested_bars = coverage["requested_bars_total"]
+    if coverage["fully_decoded"]:
+        realized = (
+            f"full requested coverage decoded ({decoded_bars} bars over "
+            f"{coverage['units']} units)"
+        )
+    else:
+        realized = (
+            f"representative sample: {decoded_bars} of {requested_bars} requested "
+            f"bars decoded over {coverage['units']} units (trained-net decode cap "
+            f"max_decode_bars={coverage['max_decode_bars']}); every decoded beat is "
+            f"judged, only the chorus coverage is reduced"
+        )
     prov = {
         "form_material": (
             f"standard-chart renders (exact): {len(chart_names)} progression "
-            f"types x {n_keys} keys x {choruses} choruses"
+            f"types x {n_keys} keys x {choruses} choruses requested; {realized}"
         ),
+        "scan_coverage": coverage,
         "responsiveness_material": "DEL6 scripted stimuli",
         "reference_sources_present": present,
         "del5_rhythm_sources_missing": missing,
@@ -738,10 +893,16 @@ def _provenance(
             "real_pair_sources_missing": real_pairs.missing,
             "real_sequences": real_pairs.real_sequences,
             "skipped_synthetic": real_pairs.skipped_synthetic,
+            "harmonic_sources": real_pairs.harmonic_sources,
+            "groove_only_sources": real_pairs.groove_only_sources,
+            "harmonic_detail": real_pairs.harmonic,
             "note": (
                 "Real rhythm-section ranges from the stage_c real-source test "
                 "subsets; the band's per-part output is compared against them "
-                "separately and never conflated with the stub/synthetic numbers."
+                "separately and never conflated with the stub/synthetic numbers. "
+                "Harmonic agreement comes from the charted sources named in "
+                "harmonic_sources; the rest contribute groove statistics only "
+                "(DEL5 missing-source/available-ranges rule)."
             ),
         }
     return prov
@@ -757,6 +918,8 @@ def evaluate_m2_checkpoint(
     choruses: int = 100,
     reference_path: str | Path | None = None,
     real_pairs_path: str | Path | None = None,
+    filobass_charts_path: str | Path | None = None,
+    max_decode_bars: int | None = None,
 ) -> M2EvaluationResult:
     """Evaluate one M2 band checkpoint and write the three-group report.
 
@@ -765,15 +928,28 @@ def evaluate_m2_checkpoint(
     the three groups, writes ``report.md`` and ``metrics.json`` under
     ``out_dir/<run_id>`` and appends a line to ``history_path`` so runs compare.
 
+    ``max_decode_bars`` caps how many bars a trained band decodes per unit, so the
+    form/chord-position scan over the standard charts stays tractable (the
+    trained-net decode is slow). The correctness check is unchanged -- every
+    decoded beat is judged -- only the coverage shrinks, and the realized coverage
+    (bars and choruses actually decoded) is recorded in the report. A
+    representative sample across progression types and keys is chosen through
+    ``chart_names``/``key_pcs``.
+
     When ``real_pairs_path`` points at a real-source stage_c test subset, the real
     rhythm-section ranges are measured from it (FiloBass/JazzSAMBA/Groove) and the
     band's per-part output is compared against those real ranges in a separate
-    section. These real numbers are reported apart and never conflated with the
-    committed-reference or synthetic-chart numbers.
+    section. ``filobass_charts_path`` adds the real harmonic-agreement range from
+    the charted FiloBass scores, which the aligned stems cannot supply. These real
+    numbers are reported apart and never conflated with the committed-reference or
+    synthetic-chart numbers.
     """
     ckpt = load_band_checkpoint(checkpoint_path)
     config = ckpt.config
     reference = load_reference(reference_path)
+
+    if max_decode_bars is not None and hasattr(ckpt.model, "max_bars"):
+        ckpt.model.max_bars = max(1, int(max_decode_bars))
 
     expectations = standard_chart_expectations(chart_names, key_pcs, choruses)
     units: list[tuple[ExpectedChart, MultiPartScore]] = []
@@ -784,6 +960,7 @@ def evaluate_m2_checkpoint(
         form_results.append((chart, form_chord_position_error(score, chart, config)))
 
     form = _aggregate_form(form_results)
+    coverage = _scan_coverage(units, config, choruses, max_decode_bars)
     parts = per_part_statistics(units, config, reference)
     resp_key = ckpt.key or Key(0, "major")
     responsiveness = band_responsiveness(ckpt.model, config, resp_key)
@@ -791,12 +968,14 @@ def evaluate_m2_checkpoint(
     real_pairs: RealPairStats | None = None
     real_pair_parts: dict[str, PartStat] = {}
     if real_pairs_path is not None:
-        real_pairs = real_pair_statistics(real_pairs_path)
+        real_pairs = real_pair_statistics(
+            real_pairs_path, filobass_charts_path=filobass_charts_path
+        )
         real_pair_parts = per_part_statistics(units, config, real_pairs.reference)
 
     names_used = sorted({c.name for c in expectations})
     n_keys = len({c.key_pc for c in expectations})
-    provenance = _provenance(reference, choruses, names_used, n_keys, real_pairs)
+    provenance = _provenance(reference, choruses, names_used, n_keys, coverage, real_pairs)
 
     run_id = f"{ckpt.name}-{datetime.now(UTC).strftime('%Y%m%d-%H%M%S-%f')}"
     record = RunRecord(
@@ -883,6 +1062,9 @@ def _metrics_json(
             "sequence_counts": real_pairs.sequence_counts,
             "real_sequences": real_pairs.real_sequences,
             "skipped_synthetic": real_pairs.skipped_synthetic,
+            "harmonic_sources": real_pairs.harmonic_sources,
+            "groove_only_sources": real_pairs.groove_only_sources,
+            "harmonic_detail": real_pairs.harmonic,
             "ranges": real_pairs.by_source,
             "band_vs_real": {
                 part: {
@@ -952,6 +1134,23 @@ def render_m2_report(
 
     lines.append("## Group 1 — Form and chord-position (standard-chart renders)")
     lines.append("")
+    cov = provenance.get("scan_coverage", {})
+    if cov:
+        if cov.get("fully_decoded"):
+            lines.append(
+                f"- Realized coverage: full requested coverage decoded "
+                f"({cov['decoded_bars_total']} bars over {cov['units']} units, "
+                f"{cov['requested_choruses_per_unit']} choruses/unit)."
+            )
+        else:
+            lines.append(
+                f"- Realized coverage: representative sample — "
+                f"{cov['decoded_bars_total']} of {cov['requested_bars_total']} "
+                f"requested bars decoded over {cov['units']} units "
+                f"(decode cap max_decode_bars={cov['max_decode_bars']}). Every "
+                f"decoded beat is judged; only the chorus coverage is reduced."
+            )
+        lines.append("")
     cpe = form.chord_position_error_rate
     lines.append(
         f"- Chord-position error rate: {_fmt(cpe)}"
@@ -969,14 +1168,22 @@ def render_m2_report(
     )
     lines.append("")
     if form.per_chart:
+        per_cov = (provenance.get("scan_coverage") or {}).get("per_chart", {})
         lines.append(
-            "| Progression | Keys | Choruses | Chord-position error | Chord-tone agreement |"
+            "| Progression | Keys | Choruses (req) | Decoded choruses | "
+            "Chord-position error | Chord-tone agreement |"
         )
-        lines.append("| --- | --- | --- | --- | --- |")
+        lines.append("| --- | --- | --- | --- | --- | --- |")
         for name in sorted(form.per_chart):
             slot = form.per_chart[name]
+            cslot = per_cov.get(name, {})
+            if cslot:
+                lo, hi = cslot["decoded_choruses_min"], cslot["decoded_choruses_max"]
+                decoded = f"{lo:g}" if lo == hi else f"{lo:g}–{hi:g}"
+            else:
+                decoded = "n/a"
             lines.append(
-                f"| {name} | {slot['keys']} | {slot['choruses']} | "
+                f"| {name} | {slot['keys']} | {slot['choruses']} | {decoded} | "
                 f"{_fmt(slot['chord_position_error_rate'])} | "
                 f"{_fmt(slot['chord_tone_agreement'])} |"
             )
@@ -1059,6 +1266,19 @@ def _render_real_pairs(
         "against them below. The authoritative DEL5 verdict is produced next "
         "cycle on the stage_c fine-tuned checkpoint, not on this one."
     )
+    harm = ", ".join(real_pairs.harmonic_sources) or "none"
+    groove_only = ", ".join(real_pairs.groove_only_sources) or "none"
+    lines.append(
+        f"- Harmonic (chord-tone) agreement range from: {harm}. Groove-only "
+        f"sources (no harmony measured): {groove_only} (DEL5 "
+        f"missing-source/available-ranges rule)."
+    )
+    if real_pairs.harmonic:
+        for src, detail in sorted(real_pairs.harmonic.items()):
+            lines.append(
+                f"- {src} harmonic agreement from {detail['rated_tracks']} charted "
+                f"{detail['part']} tracks ({detail['judged_notes']} judged notes)."
+            )
     lines.append("")
     lines.append("### Real ranges by source and part")
     lines.append("")
