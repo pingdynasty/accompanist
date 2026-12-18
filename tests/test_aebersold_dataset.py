@@ -218,3 +218,45 @@ def test_main_writes_split_dataset_and_quality_manifest(tmp_path: Path):
     for split in SPLITS:
         if (out / split / "meta.json").is_file():
             read_dataset(out / split)
+
+
+# ---------------------------------------------------------------------------
+# FiloBass-verified holdout resolution (no home-relative fallback).
+# ---------------------------------------------------------------------------
+def test_default_holdout_path_prefers_env_then_data_then_sibling(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("AEBERSOLD_HOLDOUT", raising=False)
+    data_dir = tmp_path / "data"
+    (data_dir / "aebersold").mkdir(parents=True)
+    assert dataset._default_holdout_path(data_dir) is None
+
+    # Operator-reports copy beside $DATA_DIR (resolved from data_dir.parent).
+    sibling = tmp_path / "operator-reports" / "aebersold"
+    sibling.mkdir(parents=True)
+    (sibling / "filobass_verified.json").write_text("[]")
+    assert dataset._default_holdout_path(data_dir) == str(sibling / "filobass_verified.json")
+
+    # A $DATA_DIR copy wins over the sibling.
+    data_copy = data_dir / "aebersold" / "filobass_verified.json"
+    data_copy.write_text("[]")
+    assert dataset._default_holdout_path(data_dir) == str(data_copy)
+
+    # An explicit env override wins over everything.
+    env_file = tmp_path / "explicit.json"
+    env_file.write_text("[]")
+    monkeypatch.setenv("AEBERSOLD_HOLDOUT", str(env_file))
+    assert dataset._default_holdout_path(data_dir) == str(env_file)
+
+
+def test_default_holdout_path_has_no_home_relative_fallback(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("AEBERSOLD_HOLDOUT", raising=False)
+    # A home tree that still holds the old hardcoded path must be ignored.
+    fake_home = tmp_path / "home"
+    legacy = fake_home / "devel" / "jazz-10km" / "operator-reports" / "aebersold"
+    legacy.mkdir(parents=True)
+    (legacy / "filobass_verified.json").write_text("[]")
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    data_dir = tmp_path / "data"
+    (data_dir / "aebersold").mkdir(parents=True)
+    assert dataset._default_holdout_path(data_dir) is None

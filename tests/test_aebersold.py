@@ -464,6 +464,91 @@ def test_quality_gate_excludes_low_rate_and_unresolved_and_no_bass():
 # ---------------------------------------------------------------------------
 # Model wrappers with injected stubs (no torch / torchcrepe / beat_this / basic_pitch).
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Bass channel drum/transient pre-filter (hpss_harmonic / prefilter_bass_channel).
+# ---------------------------------------------------------------------------
+def _bass_plus_kick(sr: int = 16000, seconds: float = 4.0):
+    """A sustained bass dyad with periodic broadband kick transients."""
+    t = np.arange(int(sr * seconds)) / sr
+    bass = 0.3 * np.sin(2 * np.pi * 110.0 * t) + 0.15 * np.sin(2 * np.pi * 220.0 * t)
+    rng = np.random.default_rng(0)
+    kick = np.zeros_like(t)
+    env = np.exp(-np.arange(0, 800) / 60.0)
+    for onset in np.arange(0.0, seconds, 0.5):
+        i = int(onset * sr)
+        burst = rng.standard_normal(800) * env * 0.8
+        kick[i:i + 800] += burst[: len(kick) - i]
+    return bass.astype(np.float32), kick.astype(np.float32)
+
+
+def _tone_energy(sig: np.ndarray, freq: float, sr: int) -> float:
+    spec = np.fft.rfft(sig)
+    freqs = np.fft.rfftfreq(len(sig), 1 / sr)
+    return float(np.abs(spec[np.argmin(np.abs(freqs - freq))]))
+
+
+def _band_rms(sig: np.ndarray, lo: float, hi: float, sr: int) -> float:
+    spec = np.fft.rfft(sig)
+    freqs = np.fft.rfftfreq(len(sig), 1 / sr)
+    mask = (freqs > lo) & (freqs < hi)
+    return float(np.sqrt(np.mean(np.abs(spec[mask]) ** 2))) if mask.any() else 0.0
+
+
+def test_hpss_harmonic_preserves_tone_and_suppresses_transient():
+    sr = 16000
+    bass, kick = _bass_plus_kick(sr)
+    mix = bass + kick
+    out = A.hpss_harmonic(mix)
+
+    assert out.shape == mix.shape
+    # The sustained bass partials survive almost intact.
+    for f in (110.0, 220.0):
+        before = _tone_energy(mix, f, sr)
+        after = _tone_energy(out, f, sr)
+        assert after > 0.9 * before
+    # The kick's high-band energy (where the bass has none) is strongly reduced.
+    assert _band_rms(out, 1500.0, 6000.0, sr) < 0.2 * _band_rms(mix, 1500.0, 6000.0, sr)
+
+
+def test_hpss_harmonic_is_deterministic():
+    sr = 16000
+    bass, kick = _bass_plus_kick(sr, seconds=2.0)
+    mix = bass + kick
+    assert np.array_equal(A.hpss_harmonic(mix), A.hpss_harmonic(mix))
+
+
+def test_prefilter_bass_channel_short_input_passthrough():
+    assert A.prefilter_bass_channel(np.array([0.5], dtype=np.float32), 16000).shape == (1,)
+    assert A.prefilter_bass_channel(np.zeros(0, dtype=np.float32), 16000).shape == (0,)
+
+
+def test_transcribe_bass_prefilter_is_applied():
+    calls = {"n": 0}
+
+    def fake_prefilter(audio, sr):
+        calls["n"] += 1
+        return np.asarray(audio, dtype=np.float32)
+
+    audio = np.zeros(1600, dtype=np.float32)
+    A.transcribe_bass(
+        audio, A.CREPE_SR,
+        prefilter=True, prefilter_fn=fake_prefilter,
+        predict_fn=lambda a: (np.full(10, 110.0), np.full(10, 0.9)),
+        resample_fn=lambda a, orig_sr, target_sr: a,
+    )
+    assert calls["n"] == 1
+
+    # Without the flag the pre-filter is never called.
+    calls["n"] = 0
+    A.transcribe_bass(
+        audio, A.CREPE_SR,
+        prefilter_fn=fake_prefilter,
+        predict_fn=lambda a: (np.full(10, 110.0), np.full(10, 0.9)),
+        resample_fn=lambda a, orig_sr, target_sr: a,
+    )
+    assert calls["n"] == 0
+
+
 def test_run_torchcrepe_with_stubs():
     audio = np.zeros(32000, dtype=np.float32)
 

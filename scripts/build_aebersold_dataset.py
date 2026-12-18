@@ -198,15 +198,23 @@ def resolve_dataset_holdout(records: list[dict], holdout_path: Path | None) -> f
 
 
 def _default_holdout_path(data_dir: Path) -> str | None:
-    """The FiloBass-verified holdout list: the ``$DATA_DIR`` copy, else the
-    operator's read-only reports copy (the transcriber's own source)."""
+    """The FiloBass-verified holdout list, resolved without a home-relative path.
+
+    In priority order: the ``AEBERSOLD_HOLDOUT`` environment variable (an explicit
+    override), the ``$DATA_DIR`` copy, then the operator's read-only reports copy
+    located beside ``$DATA_DIR`` (``$DATA_DIR/../operator-reports/...``, the
+    transcriber's own source). Resolving the reports copy relative to the
+    configured ``$DATA_DIR`` rather than ``$HOME`` keeps the behaviour this loop
+    relies on while dropping the hardcoded home directory.
+    """
+    env = os.environ.get("AEBERSOLD_HOLDOUT")
     candidates = [
+        Path(env) if env else None,
         data_dir / "aebersold" / "filobass_verified.json",
-        Path.home() / "devel" / "jazz-10km" / "operator-reports"
-        / "aebersold" / "filobass_verified.json",
+        data_dir.parent / "operator-reports" / "aebersold" / "filobass_verified.json",
     ]
     for path in candidates:
-        if path.is_file():
+        if path is not None and path.is_file():
             return str(path)
     return None
 

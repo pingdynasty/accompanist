@@ -2,9 +2,10 @@
 
 This turns a split-stereo Jamey Aebersold play-along recording into the project
 multi-part token format: beats and downbeats from the full mix (Beat This!),
-a monophonic bass line from the left channel (torchcrepe), a polyphonic piano
-part from the right channel (basic-pitch), a chord chart aligned to the detected
-bars, and the whole thing emitted as a :class:`~accompanist.tokenizer.MultiPartScore`
+a monophonic bass line from the left channel (torchcrepe, after a drum/transient
+pre-filter), a polyphonic piano part from the right channel (basic-pitch), a
+chord chart aligned to the detected bars, and the whole thing emitted as a
+:class:`~accompanist.tokenizer.MultiPartScore`
 over the band tokenizer vocabulary (see :mod:`accompanist.duet`).
 
 Layering
@@ -60,6 +61,8 @@ __all__ = [
     "split_channels",
     "run_torchcrepe",
     "f0_to_notes",
+    "hpss_harmonic",
+    "prefilter_bass_channel",
     "transcribe_bass",
     "piano_events_to_notes",
     "transcribe_piano",
@@ -358,13 +361,162 @@ def f0_to_notes(
     return notes
 
 
-def transcribe_bass(audio: np.ndarray, sr: int, **kwargs) -> list[TNote]:
-    """Transcribe a monophonic bass line from a mono signal."""
+# ---------------------------------------------------------------------------
+# Bass channel pre-filter: suppress drum/transient bleed before pitch tracking.
+# ---------------------------------------------------------------------------
+# On a split Aebersold track the bass channel is bass + drums, so kick and snare
+# transients leak into the monophonic pitch tracker (torchcrepe) and pull it off
+# the bass note or suppress it entirely -- the dominant cause of low bass
+# chord-tone agreement in the tier-1 quality gate. Harmonic/percussive source
+# separation by median filtering (Fitzgerald 2010) splits a magnitude
+# spectrogram into a horizontal (sustained, pitched) part and a vertical
+# (broadband, transient) part: a time-axis median passes steady tones and a
+# frequency-axis median passes transient bursts. The bass is the harmonic part,
+# so keeping it and masking out the percussive part leaves the pitch tracker a
+# clean sustained line. This is the bass analogue of the piano drum-bleed filter
+# (issue55): same separation, but the harmonic part is kept for pitch rather than
+# the percussive part discarded for chords. It is pure NumPy (SciPy only for a
+# fast median, with a NumPy fallback), deterministic and CPU-only.
+
+
+def _hann_window(n: int) -> np.ndarray:
+    return 0.5 - 0.5 * np.cos(2 * np.pi * np.arange(n) / n)
+
+
+def _stft(y: np.ndarray, n_fft: int, hop_length: int) -> np.ndarray:
+    """Short-time Fourier transform, ``(n_frames, n_bins)``, centred (reflect pad)."""
+    y = np.asarray(y, dtype=np.float64)
+    win = _hann_window(n_fft)
+    pad = n_fft // 2
+    yp = np.pad(y, pad, mode="reflect") if len(y) > pad else np.pad(y, (pad, pad))
+    if len(yp) < n_fft:
+        yp = np.pad(yp, (0, n_fft - len(yp)))
+    n_frames = 1 + (len(yp) - n_fft) // hop_length
+    idx = np.arange(n_fft)[None, :] + hop_length * np.arange(n_frames)[:, None]
+    return np.fft.rfft(yp[idx] * win[None, :], axis=1)
+
+
+def _istft(S: np.ndarray, n_fft: int, hop_length: int, length: int) -> np.ndarray:
+    """Inverse of :func:`_stft` by windowed overlap-add, trimmed to ``length``."""
+    win = _hann_window(n_fft)
+    frames = np.fft.irfft(S, n=n_fft, axis=1)
+    n_frames = frames.shape[0]
+    expected = n_fft + hop_length * (n_frames - 1)
+    out = np.zeros(expected)
+    wsum = np.zeros(expected)
+    w2 = win * win
+    for i in range(n_frames):
+        s = i * hop_length
+        out[s:s + n_fft] += frames[i] * win
+        wsum[s:s + n_fft] += w2
+    nz = wsum > 1e-8
+    out[nz] /= wsum[nz]
+    pad = n_fft // 2
+    out = out[pad:pad + length]
+    if len(out) < length:
+        out = np.pad(out, (0, length - len(out)))
+    return out
+
+
+def _median_filter_axis(x: np.ndarray, size: int, axis: int) -> np.ndarray:
+    """1-D median filter of length ``size`` along ``axis`` (reflect boundary)."""
+    if size <= 1:
+        return x
+    try:
+        from scipy.ndimage import median_filter
+
+        footprint = [1] * x.ndim
+        footprint[axis] = size
+        return median_filter(x, size=tuple(footprint), mode="reflect")
+    except Exception:  # noqa: BLE001 -- SciPy missing: slower NumPy fallback.
+        pad = [(0, 0)] * x.ndim
+        pad[axis] = (size // 2, size - size // 2 - 1)
+        xp = np.pad(x, pad, mode="reflect")
+        windows = np.lib.stride_tricks.sliding_window_view(xp, size, axis=axis)
+        return np.median(windows, axis=-1)
+
+
+def hpss_harmonic(
+    audio: np.ndarray,
+    *,
+    n_fft: int = 1024,
+    hop_length: int = 256,
+    kernel: int = 31,
+    power: float = 2.0,
+    stft_fn: Callable | None = None,
+    istft_fn: Callable | None = None,
+) -> np.ndarray:
+    """Return the harmonic (sustained, pitched) component of ``audio``.
+
+    A soft Wiener mask from a time-axis median (harmonic enhancer) and a
+    frequency-axis median (percussive enhancer) of the magnitude spectrogram
+    keeps the pitched energy and attenuates broadband transients. ``kernel`` is
+    the median length on both axes; ``power`` sharpens the mask. ``stft_fn`` /
+    ``istft_fn`` are injection points for tests. Deterministic, CPU-only.
+    """
+    audio = np.asarray(audio, dtype=np.float64)
+    if audio.size < 2:
+        return audio.astype(np.float32)
+    stft = stft_fn or _stft
+    istft = istft_fn or _istft
+    spec = stft(audio, n_fft, hop_length)
+    mag = np.abs(spec)
+    harmonic = _median_filter_axis(mag, kernel, axis=0)
+    percussive = _median_filter_axis(mag, kernel, axis=1)
+    hp = harmonic ** power
+    pp = percussive ** power
+    mask = hp / (hp + pp + 1e-10)
+    return istft(spec * mask, n_fft, hop_length, audio.shape[0]).astype(np.float32)
+
+
+def prefilter_bass_channel(
+    audio: np.ndarray,
+    sr: int,
+    *,
+    n_fft: int = 2048,
+    hop_length: int = 256,
+    kernel: int = 31,
+    power: float = 2.0,
+    **kwargs,
+) -> np.ndarray:
+    """Suppress drum/transient bleed on the bass channel before pitch tracking.
+
+    Keeps the harmonic component (:func:`hpss_harmonic`) so kick/snare transients
+    no longer pull torchcrepe off the sustained bass note. The defaults assume a
+    16 kHz signal (torchcrepe's rate): a 2048-sample window (good low-frequency
+    resolution for the bass register) hopped every 256 samples, with a 31-frame
+    (~0.5 s) median on time and a 31-bin median on frequency. ``sr`` is accepted
+    for a consistent ``(audio, sr)`` signature and is otherwise unused here.
+    Deterministic and CPU-only.
+    """
+    del sr  # the frame parameters, not an absolute rate, set the separation.
+    return hpss_harmonic(
+        audio, n_fft=n_fft, hop_length=hop_length, kernel=kernel, power=power, **kwargs
+    )
+
+
+def transcribe_bass(
+    audio: np.ndarray,
+    sr: int,
+    *,
+    prefilter: bool = False,
+    prefilter_fn: Callable | None = None,
+    **kwargs,
+) -> list[TNote]:
+    """Transcribe a monophonic bass line from a mono signal.
+
+    With ``prefilter`` the bass channel passes through a drum/transient
+    suppressor (:func:`prefilter_bass_channel`, or an injected ``prefilter_fn``)
+    before torchcrepe, so percussive bleed no longer corrupts the pitch track.
+    """
     run_kwargs = {
         k: kwargs.pop(k)
         for k in ("fmin", "fmax", "model", "hop_length", "batch_size", "predict_fn", "resample_fn")
         if k in kwargs
     }
+    if prefilter:
+        pf = prefilter_fn or prefilter_bass_channel
+        audio = pf(audio, sr)
     f0, pd, times = run_torchcrepe(audio, sr, **run_kwargs)
     return f0_to_notes(f0, pd, times, **kwargs)
 
