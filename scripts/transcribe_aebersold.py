@@ -42,6 +42,20 @@ def _norm(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", text.lower())
 
 
+def transcribe_bass_filtered(bass_ch, sr: int, librosa, *, model: str = "tiny"):
+    """Bass transcription with the drum/transient pre-filter before torchcrepe.
+
+    The bass channel is resampled to torchcrepe's rate once, drum/transient bleed
+    is suppressed (:func:`accompanist.aebersold.prefilter_bass_channel`), and the
+    cleaned signal is pitch-tracked. Resampling first keeps the prefilter at the
+    rate its frame parameters assume and lets torchcrepe skip its own resample.
+    """
+    y = np.asarray(bass_ch, dtype=np.float32)
+    if sr != A.CREPE_SR:
+        y = librosa.resample(y, orig_sr=sr, target_sr=A.CREPE_SR)
+    return A.transcribe_bass(y, A.CREPE_SR, prefilter=True, model=model)
+
+
 def filobass_id_to_tune(data_dir: Path) -> dict[str, str]:
     """Map FiloBass track id -> track name, from Edit_Data.csv."""
     path = data_dir / "filobass" / "notebooks_and_scripts" / "Edit_Data.csv"
@@ -157,6 +171,17 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="re-align/re-measure from saved transcriptions (no audio, no models, CPU-only)",
     )
+    parser.add_argument(
+        "--refilter-bass",
+        action="store_true",
+        help="re-transcribe only the bass with the drum/transient pre-filter, reusing "
+             "cached beats/downbeats/piano (no Beat This!, no basic-pitch); resumable",
+    )
+    parser.add_argument(
+        "--skip-above", type=float, default=0.60,
+        help="in --refilter-bass, skip a track whose cached bass already agrees with "
+             "the chart at or above this rate (leave the clean cache untouched)",
+    )
     parser.add_argument("--onset-tol", type=float, default=0.05)
     parser.add_argument(
         "--max-minutes", type=float, default=None,
@@ -178,6 +203,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.rescore:
         return rescore(data_dir, derived, args)
+
+    if args.refilter_bass:
+        return refilter_bass(data_dir, derived, args)
 
     import librosa
     import soundfile as sf
@@ -239,7 +267,7 @@ def main(argv: list[str] | None = None) -> int:
         bass_ch, piano_ch, separated = A.split_channels(audio, track.stereo_layout)
         beats, downbeats = A.detect_beats(path, file2beats=file2beats)
 
-        bass = A.transcribe_bass(bass_ch, sr, model=args.crepe_model)
+        bass = transcribe_bass_filtered(bass_ch, sr, librosa, model=args.crepe_model)
         work_wav = work_dir / f"{stem}.piano.wav"
         sf.write(str(work_wav), piano_ch, sr)
         piano = A.transcribe_piano(work_wav, predict_fn=bp_predict)
@@ -454,6 +482,140 @@ def rescore(data_dir: Path, derived: Path, args) -> int:
     (metrics_dir / "_summary.json").write_text(json.dumps(
         {"n_tracks": len(summary), "tracks": summary}, indent=2) + "\n")
     print(f"\nrescored {len(summary)} tracks into {metrics_dir}")
+    return 0
+
+
+def refilter_bass(data_dir: Path, derived: Path, args) -> int:
+    """Re-transcribe the bass of the affected tracks with the drum/transient filter.
+
+    For each tier track whose cached bass agrees with the chart below
+    ``--skip-above`` (the excluded and flagged tracks), re-decode the audio, apply
+    the drum/transient pre-filter to the bass channel and re-run torchcrepe.
+    Beats, downbeats and the piano part are reused from the cache (no Beat This!,
+    no basic-pitch), so only what the new filter changes is recomputed. The
+    filtered bass replaces the cache **only when it agrees with the chart at least
+    as well** as the original; otherwise the original bass is kept, so the filter
+    can never regress a track. Tracks already at or above ``--skip-above`` keep
+    their cache untouched. The pre-filter and pitch tracker are CPU-only. With
+    ``--resume`` a track already carrying a bass-prefilter marker is skipped, so
+    the pass is resumable under ``--max-minutes``.
+    """
+    import librosa
+    import torch
+
+    torch.set_num_threads(os.cpu_count() or 4)
+
+    charts_dir = derived / "charts"
+    trans_dir = derived / "transcriptions"
+    tokens_dir = derived / "tokens"
+    metrics_dir = derived / "metrics"
+
+    tracks = A.load_tracks(data_dir, args.tier)
+    if args.only:
+        tracks = [t for t in tracks if args.only in t.file]
+    if args.only_verified:
+        tracks = [t for t in tracks if t.filobass_id is not None]
+    if args.limit:
+        tracks = tracks[: args.limit]
+
+    run_start = time.time()
+    budget_s = args.max_minutes * 60 if args.max_minutes else None
+    summary: list[dict] = []
+    for idx, track in enumerate(tracks, 1):
+        stem = A.track_stem(track)
+        trans_path = trans_dir / f"{stem}.json"
+        metrics_path = metrics_dir / f"{stem}.json"
+        if not trans_path.is_file():
+            print(f"[{idx}/{len(tracks)}] no transcription, skip {track.file}")
+            continue
+        tr = json.loads(trans_path.read_text())
+        if args.resume and tr.get("bass_prefilter"):
+            print(f"[{idx}/{len(tracks)}] skip (done) {track.file}")
+            if metrics_path.is_file():
+                summary.append(json.loads(metrics_path.read_text()))
+            continue
+
+        beats = np.asarray(tr["beats_s"], dtype=np.float64)
+        downbeats = np.asarray(tr["downbeats_s"], dtype=np.float64)
+        piano = [_tnote(d) for d in tr.get("piano", [])]
+        old_bass = [_tnote(d) for d in tr.get("bass", [])]
+
+        chart_path = charts_dir / f"{stem}.json"
+        chart_doc = json.loads(chart_path.read_text()) if chart_path.is_file() else {}
+        before = A.anchor_chart_phase_detail(chart_doc, downbeats, beats, old_bass, piano)
+
+        if before.rate is not None and before.rate >= args.skip_above:
+            print(f"[{idx}/{len(tracks)}] skip (rate {before.rate:.3f} >= "
+                  f"{args.skip_above}) {track.file}")
+            if metrics_path.is_file():
+                summary.append(json.loads(metrics_path.read_text()))
+            continue
+        if budget_s is not None and time.time() - run_start > budget_s:
+            print(f"[{idx}/{len(tracks)}] time budget reached, stopping "
+                  f"(resume to continue)", flush=True)
+            break
+
+        path = A.audio_path(data_dir, track)
+        t0 = time.time()
+        print(f"[{idx}/{len(tracks)}] {track.file} ({track.stereo_layout})", flush=True)
+        try:
+            audio, sr = librosa.load(str(path), sr=None, mono=False)
+        except Exception as exc:  # noqa: BLE001
+            print(f"    decode error: {exc}", flush=True)
+            continue
+        bass_ch, _piano_ch, _sep = A.split_channels(audio, track.stereo_layout)
+        filtered = transcribe_bass_filtered(bass_ch, sr, librosa, model=args.crepe_model)
+        after = A.anchor_chart_phase_detail(chart_doc, downbeats, beats, filtered, piano)
+
+        br = before.rate if before.rate is not None else -1.0
+        ar = after.rate if after.rate is not None else -1.0
+        if ar >= br:
+            bass, marker, kept = filtered, "hpss", "filtered"
+        else:
+            bass, marker, kept = old_bass, "original", "original"
+
+        chosen = after if kept == "filtered" else before
+        alignment = A.align_chart(chart_doc, downbeats, beats, anchor_bar=chosen.anchor)
+        score, cfg = A.build_score(bass, piano, beats, alignment)
+        tokenizer = Tokenizer(cfg)
+        try:
+            token_ids = tokenizer.encode_parts_ids(score)
+            token_error = None
+        except Exception as exc:  # noqa: BLE001
+            token_ids = []
+            token_error = str(exc)
+
+        tr["bass"] = [asdict(n) for n in bass]
+        tr["bass_prefilter"] = marker
+        trans_path.write_text(json.dumps(tr) + "\n")
+        (tokens_dir / f"{stem}.json").write_text(json.dumps({
+            "stem": stem, "token_ids": token_ids,
+            "part_names": list(cfg.part_names), "vocab_size": len(tokenizer.vocab),
+        }) + "\n")
+
+        rec = json.loads(metrics_path.read_text()) if metrics_path.is_file() else {
+            "stem": stem, "file": track.file, "filobass_id": track.filobass_id,
+        }
+        rec["n_bass_notes"] = len(bass)
+        rec["n_tokens"] = len(token_ids)
+        rec["token_error"] = token_error
+        rec["anchor_bar"] = chosen.anchor
+        rec["piano_chord_tone_rate"] = A.chord_tone_rate(piano, beats, alignment)
+        rec["chart_alignment"] = chart_alignment_check(alignment)
+        rec["bass_prefilter"] = marker
+        rec["bass_anchor_rate_before"] = None if before.rate is None else round(before.rate, 4)
+        rec["bass_anchor_rate_filtered"] = None if after.rate is None else round(after.rate, 4)
+        rec["bass_anchor_rate_after"] = None if chosen.rate is None else round(chosen.rate, 4)
+        metrics_path.write_text(json.dumps(rec, indent=2) + "\n")
+        summary.append(rec)
+        fr = "n/a" if after.rate is None else f"{after.rate:.3f}"
+        br_s = "n/a" if before.rate is None else f"{before.rate:.3f}"
+        print(f"    {time.time() - t0:.1f}s  bass {len(old_bass)}->{len(bass)}  "
+              f"rate {br_s}->filt {fr} kept={kept}", flush=True)
+
+    (metrics_dir / "_summary.json").write_text(json.dumps(
+        {"n_tracks": len(summary), "tracks": summary}, indent=2) + "\n")
+    print(f"\nrefiltered {len(summary)} tracks into {metrics_dir}")
     return 0
 
 
