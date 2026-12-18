@@ -5,8 +5,10 @@ duet and record it as multitrack MIDI. Run with ``--help`` for all options; the
 README "Playable demo" section is the full walkthrough.
 
 Offline (the default) a scripted performer drives the session headlessly. With
-``LIVE_MIDI=1`` and no ``--performer``, a real performer plays through the
-virtual ports the engine owns.
+``LIVE_MIDI=1`` and no ``--performer`` the session is live: by default it opens
+the first available MIDI input and output ports, ``--in-port``/``--out-port``
+pick ports by name, and ``--virtual`` opens the engine's own virtual ports
+instead. ``--list-ports`` prints the available ports and exits.
 """
 
 from __future__ import annotations
@@ -28,7 +30,13 @@ from accompanist.demo import (  # noqa: E402
     run_session,
     write_recording,
 )
-from accompanist.engine.live import live_enabled  # noqa: E402
+from accompanist.engine.live import (  # noqa: E402
+    LivePortError,
+    LivePorts,
+    PortRequest,
+    list_ports,
+    live_enabled,
+)
 from accompanist.engine.performers import PERFORMERS  # noqa: E402
 
 
@@ -74,6 +82,40 @@ def build_parser() -> argparse.ArgumentParser:
         "--out", default=None, help="output MIDI path (default: ./m1-demo.mid)"
     )
     parser.add_argument(
+        "--in-port",
+        default=None,
+        metavar="NAME",
+        help=(
+            "live only: MIDI input port to read the performer from. Matches an "
+            "existing port by exact name, then case-insensitive substring; if NAME "
+            "matches none, a virtual input port called NAME is created. Default: "
+            "the first available existing input port"
+        ),
+    )
+    parser.add_argument(
+        "--out-port",
+        default=None,
+        metavar="NAME",
+        help=(
+            "live only: MIDI output port to send the accompaniment to, matched like "
+            "--in-port. Default: the first available existing output port"
+        ),
+    )
+    parser.add_argument(
+        "--virtual",
+        action="store_true",
+        help=(
+            "live only: open the engine's own virtual ports ('accompanist performer "
+            "in' / 'accompanist out') instead of existing devices; a per-direction "
+            "--in-port / --out-port still overrides its side"
+        ),
+    )
+    parser.add_argument(
+        "--list-ports",
+        action="store_true",
+        help="live only: print the available MIDI input and output ports and exit",
+    )
+    parser.add_argument(
         "--log",
         nargs="?",
         const="",
@@ -95,8 +137,46 @@ def _output_path(arg: str | None) -> Path:
     return Path("m1-demo.mid")
 
 
+def _port_request(name: str | None, virtual: bool) -> PortRequest:
+    """Build a PortRequest for one direction from the CLI flags.
+
+    A named port always follows the name-matching rule. With no name, ``--virtual``
+    asks for the engine's default virtual port, otherwise the first existing port.
+    """
+    if name is not None:
+        return PortRequest(name=name)
+    if virtual:
+        return PortRequest(virtual=True)
+    return PortRequest()
+
+
+def _list_ports() -> int:
+    if not live_enabled():
+        print(
+            "set LIVE_MIDI=1 to list MIDI ports (the live path is off by default)",
+            file=sys.stderr,
+        )
+        return 2
+    inputs, outputs = list_ports()
+    print("MIDI input ports:")
+    for name in inputs:
+        print(f"  {name}")
+    if not inputs:
+        print("  (none)")
+    print("MIDI output ports:")
+    for name in outputs:
+        print(f"  {name}")
+    if not outputs:
+        print("  (none)")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+
+    if args.list_ports:
+        return _list_ports()
+
     settings = DemoSettings(
         key=Key.parse(args.key),
         bpm=args.tempo,
@@ -116,8 +196,22 @@ def main(argv: list[str] | None = None) -> int:
 
     live = live_enabled() and args.performer is None
     if live:
-        print("LIVE_MIDI: opening virtual ports; play when the count-in ends.")
-        recording = run_session(settings, log_path=log_path)
+        ports = LivePorts(
+            _port_request(args.in_port, args.virtual),
+            _port_request(args.out_port, args.virtual),
+        )
+        try:
+            ports.open()
+        except LivePortError as err:
+            print(f"error: {err}", file=sys.stderr)
+            return 2
+        print(f"LIVE_MIDI: {ports.in_opened.describe('input')}")
+        print(f"LIVE_MIDI: {ports.out_opened.describe('output')}")
+        print("Play when the count-in ends.")
+        try:
+            recording = run_session(settings, log_path=log_path, ports=ports)
+        finally:
+            ports.close()
     else:
         performer = args.performer or DEFAULT_PERFORMER
         if live_enabled():

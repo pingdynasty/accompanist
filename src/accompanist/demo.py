@@ -426,16 +426,23 @@ def run_session(
     responder: Responder | None = None,
     config: TokenizerConfig | None = None,
     log_path: str | Path | None = None,
+    ports: LivePorts | None = None,
 ) -> SessionRecording:
     """Run one session, live when ``LIVE_MIDI=1`` and no performer is scripted.
 
     A scripted ``performer`` always forces the offline path, so tests and the
-    gate stay headless even if ``LIVE_MIDI`` leaks into the environment. When
-    ``log_path`` is given, the per-tick timeline is written there.
+    gate stay headless even if ``LIVE_MIDI`` leaks into the environment. On the
+    live path ``ports`` selects which MIDI ports to use; when omitted the engine
+    opens its own virtual ports. When ``log_path`` is given, the per-tick timeline
+    is written there.
     """
     if performer is None and live_enabled():
         return run_live_session(
-            settings, responder=responder, config=config, log_path=log_path
+            settings,
+            responder=responder,
+            config=config,
+            log_path=log_path,
+            ports=ports,
         )
     return run_offline(
         settings, performer, responder=responder, config=config, log_path=log_path

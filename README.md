@@ -65,16 +65,36 @@ python scripts/play_m1.py --key "Eb major" --tempo 132 --feel 0.6 \
 
 ### Live (MIDI keyboard)
 
-With `LIVE_MIDI=1` and no `--performer`, the app opens the virtual MIDI ports the
-engine creates and plays against a real performer. It only ever uses the virtual
-ports it creates; it never opens or sends to the hardware devices attached to the
-machine. Connect your keyboard to the `accompanist performer in` port and your
-synth to the `accompanist out` port, then:
+With `LIVE_MIDI=1` and no `--performer`, the app plays against a real performer
+over MIDI ports. By default it opens the **first available existing** input and
+output ports, so you can plug in a keyboard and a synth and play without a MIDI
+router. Pick ports by name with `--in-port`/`--out-port` (matched by exact name
+first, then a case-insensitive substring; an unknown name creates a virtual port
+with that name). List what is connected with `--list-ports`. At start the app
+prints which port it opened and whether it already existed or was created.
 
 ```sh
+# List the available MIDI ports.
+LIVE_MIDI=1 python scripts/play_m1.py --list-ports
+
+# Play directly from a keyboard into a synth, chosen by name.
 LIVE_MIDI=1 python scripts/play_m1.py --key "C major" --tempo 120 --feel 0.5 \
-    --voice bass --bars 8 --out session.mid
+    --voice bass --bars 8 --in-port "Keystation" --out-port "FluidSynth" \
+    --out session.mid
 ```
 
 Play once the count-in ends; the session records for `--bars` bars.
+
+> **Safety:** the default opens the real MIDI devices attached to this machine.
+> That is for your own sessions only. Any scripted or automated run must pass
+> `--virtual`, which opens the engine's own virtual ports (`accompanist performer
+> in` / `accompanist out`) and never touches hardware:
+
+```sh
+LIVE_MIDI=1 python scripts/play_m1.py --key "C major" --tempo 120 --feel 0.5 \
+    --voice bass --bars 8 --virtual --out session.mid
+```
+
+Connect your keyboard to the `accompanist performer in` port and your synth to
+the `accompanist out` port.
 

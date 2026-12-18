@@ -11,6 +11,7 @@ a port.
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
 
 from accompanist.tokenizer import TokenizerConfig
 
@@ -21,7 +22,17 @@ from .responder import Responder, ResponderContext
 from .scheduler import _clamp_pitch
 from .timeline import EmittedNote, TimelineLog
 
-__all__ = ["live_enabled", "require_live", "LivePorts", "run_live"]
+__all__ = [
+    "live_enabled",
+    "require_live",
+    "LivePortError",
+    "PortRequest",
+    "OpenedPort",
+    "match_port",
+    "list_ports",
+    "LivePorts",
+    "run_live",
+]
 
 _DEFAULT_IN_PORT = "accompanist performer in"
 _DEFAULT_OUT_PORT = "accompanist out"
@@ -40,19 +51,139 @@ def require_live() -> None:
         )
 
 
-class LivePorts:
-    """A pair of virtual rtmidi ports the engine owns.
+class LivePortError(RuntimeError):
+    """A requested MIDI port could not be resolved to exactly one port."""
 
-    Only virtual ports the engine creates are opened; no existing hardware port
-    is opened or targeted. Usable as a context manager.
+
+@dataclass(frozen=True)
+class PortRequest:
+    """How to open one direction's MIDI port.
+
+    - ``virtual`` true: create a virtual port named ``name`` (or the direction's
+      default name when ``name`` is None). This is the only mode agents, tests,
+      the scripted session and the DEL3 timing measurement may ever use.
+    - ``name`` given, ``virtual`` false: match an existing port by ``name`` (exact
+      first, then a case-insensitive substring); open the match, or, when no port
+      matches, create a virtual port named ``name``.
+    - ``name`` None, ``virtual`` false: open the first available existing port, or
+      fail when none exists. Opens a real hardware port, so it is for the
+      operator's own sessions only.
+    """
+
+    name: str | None = None
+    virtual: bool = False
+
+
+@dataclass(frozen=True)
+class OpenedPort:
+    """Which port was opened, and whether it already existed or was created."""
+
+    name: str
+    created: bool
+
+    def describe(self, direction: str) -> str:
+        if self.created:
+            return f"created virtual {direction} port {self.name!r}"
+        return f"opened existing {direction} port {self.name!r}"
+
+
+def match_port(available: list[str], name: str) -> int | None:
+    """Index of the one port matching ``name``, or None when nothing matches.
+
+    An exact name match wins over substring matches. A case-insensitive substring
+    match is tried only when there is no exact match. Raises
+    :class:`LivePortError` listing the candidates when more than one port matches
+    at the level that first matches.
+    """
+    exact = [i for i, p in enumerate(available) if p == name]
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        matched = ", ".join(repr(available[i]) for i in exact)
+        raise LivePortError(
+            f"{len(exact)} ports are named {name!r}: {matched}; name it more precisely"
+        )
+    lowered = name.lower()
+    subs = [i for i, p in enumerate(available) if lowered in p.lower()]
+    if len(subs) == 1:
+        return subs[0]
+    if len(subs) > 1:
+        matched = ", ".join(repr(available[i]) for i in subs)
+        raise LivePortError(
+            f"{name!r} matches {len(subs)} ports: {matched}; name it more precisely"
+        )
+    return None
+
+
+def _open_port(
+    midi: object, request: PortRequest, default_name: str, direction: str
+) -> OpenedPort:
+    """Open one rtmidi port per ``request`` and report what was opened.
+
+    ``midi`` is an rtmidi ``MidiIn``/``MidiOut`` (or a fake exposing ``get_ports``,
+    ``open_port`` and ``open_virtual_port``). This does not gate on ``LIVE_MIDI``;
+    :class:`LivePorts` does that before it is reached.
+    """
+    if request.virtual:
+        name = request.name or default_name
+        midi.open_virtual_port(name)  # type: ignore[attr-defined]
+        return OpenedPort(name, created=True)
+
+    available = list(midi.get_ports())  # type: ignore[attr-defined]
+    if request.name is None:
+        if not available:
+            raise LivePortError(
+                f"no MIDI {direction} ports are available; connect a device or pass "
+                "--virtual to use the engine's own virtual ports"
+            )
+        midi.open_port(0)  # type: ignore[attr-defined]
+        return OpenedPort(available[0], created=False)
+
+    index = match_port(available, request.name)
+    if index is None:
+        midi.open_virtual_port(request.name)  # type: ignore[attr-defined]
+        return OpenedPort(request.name, created=True)
+    midi.open_port(index)  # type: ignore[attr-defined]
+    return OpenedPort(available[index], created=False)
+
+
+def list_ports() -> tuple[list[str], list[str]]:
+    """The available input and output MIDI port names. Requires ``LIVE_MIDI=1``.
+
+    Only enumerates ports; it never opens or sends to one.
+    """
+    require_live()
+    import rtmidi  # lazy: never imported when live mode is off
+
+    midi_in = rtmidi.MidiIn()
+    midi_out = rtmidi.MidiOut()
+    try:
+        return list(midi_in.get_ports()), list(midi_out.get_ports())
+    finally:
+        del midi_in
+        del midi_out
+
+
+class LivePorts:
+    """A pair of rtmidi ports the engine drives, usable as a context manager.
+
+    Each direction follows its :class:`PortRequest`. With no requests both
+    default to the engine's own virtual ports, so engine-internal callers, agents
+    and tests never touch hardware. Opening an existing hardware port happens only
+    when a request asks for it (a name that matches, or the first-existing
+    default), which is for the operator's own sessions.
     """
 
     def __init__(
-        self, in_name: str = _DEFAULT_IN_PORT, out_name: str = _DEFAULT_OUT_PORT
+        self,
+        in_request: PortRequest | None = None,
+        out_request: PortRequest | None = None,
     ) -> None:
         require_live()
-        self.in_name = in_name
-        self.out_name = out_name
+        self.in_request = in_request or PortRequest(virtual=True)
+        self.out_request = out_request or PortRequest(virtual=True)
+        self.in_opened: OpenedPort | None = None
+        self.out_opened: OpenedPort | None = None
         self._midi_in = None
         self._midi_out = None
 
@@ -62,8 +193,12 @@ class LivePorts:
 
         self._midi_in = rtmidi.MidiIn()
         self._midi_out = rtmidi.MidiOut()
-        self._midi_in.open_virtual_port(self.in_name)
-        self._midi_out.open_virtual_port(self.out_name)
+        self.in_opened = _open_port(
+            self._midi_in, self.in_request, _DEFAULT_IN_PORT, "input"
+        )
+        self.out_opened = _open_port(
+            self._midi_out, self.out_request, _DEFAULT_OUT_PORT, "output"
+        )
         return self
 
     def poll(self) -> list[tuple[list[int], float]]:

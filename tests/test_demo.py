@@ -187,3 +187,30 @@ def test_cli_main_writes_recording(tmp_path):
     assert out.with_suffix(".json").exists()
     midi = mido.MidiFile(str(out))
     assert midi.type == 1
+
+
+def test_cli_port_request_building():
+    cli = _load_cli()
+    # A named port follows the name-matching rule (never a forced virtual port).
+    named = cli._port_request("Keystation", virtual=False)
+    assert named.name == "Keystation"
+    assert named.virtual is False
+    # --virtual with no name asks for the engine's own virtual port.
+    virt = cli._port_request(None, virtual=True)
+    assert virt.name is None
+    assert virt.virtual is True
+    # A named port overrides --virtual for its own direction.
+    assert cli._port_request("Synth", virtual=True).virtual is False
+    # No name, no --virtual: the first-existing default (opens a real device).
+    default = cli._port_request(None, virtual=False)
+    assert default.name is None
+    assert default.virtual is False
+
+
+def test_cli_list_ports_requires_live(monkeypatch, capsys):
+    # Without LIVE_MIDI the CLI never enumerates (and never imports rtmidi); it
+    # fails with a clear message so a headless gate stays headless.
+    monkeypatch.delenv("LIVE_MIDI", raising=False)
+    rc = _load_cli().main(["--list-ports"])
+    assert rc == 2
+    assert "LIVE_MIDI=1" in capsys.readouterr().err
