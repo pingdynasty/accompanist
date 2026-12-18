@@ -74,6 +74,7 @@ __all__ = [
     "chord_to_pitch_classes",
     "to_band_chord_label",
     "chart_bar_labels",
+    "chart_bar_cells",
     "anchor_chart_phase",
     "align_chart",
     "build_score",
@@ -806,29 +807,50 @@ def _reduce_quality(q: str) -> str:
 # ---------------------------------------------------------------------------
 # Chart -> bar alignment.
 # ---------------------------------------------------------------------------
-def chart_bar_labels(chart_doc: dict, n_bars: int) -> list[str | None]:
-    """A per-bar chord-label sequence from a derived chart JSON document.
+def _as_cell(entry: object) -> list[str] | None:
+    """Normalise one chart bar entry to a list of sub-bar chord labels.
 
-    ``chart_doc`` is one file written by ``scripts/build_aebersold_charts.py``.
-    The returned list has ``n_bars`` entries, one label per detected bar, formed
-    by repeating the chart's one-chorus progression across the choruses; cycling
-    play-alongs advance one key per chorus. A bar the chart cannot label (an
-    unresolved chart) is ``None``.
+    A bar entry is either a single chord label (one chord for the whole bar) or
+    a list of chord labels that subdivide the bar evenly (the sub-bar harmonic
+    rhythm the complex built forms need). ``None`` or an empty entry means the
+    bar cannot be labelled.
+    """
+    if entry is None:
+        return None
+    if isinstance(entry, (list, tuple)):
+        cell = [str(c) for c in entry if c]
+        return cell or None
+    text = str(entry)
+    return [text] if text else None
+
+
+def chart_bar_cells(chart_doc: dict, n_bars: int) -> list[list[str] | None]:
+    """Per-bar sub-bar chord cells from a derived chart JSON document.
+
+    Like :func:`chart_bar_labels` but each detected bar is a *cell*: a list of
+    one or more chord labels evenly subdividing the bar. A single-chord bar is a
+    one-element cell; a bar whose built form changes harmony mid-bar (a
+    turnaround, a ii-V inside the bar) is a two-or-more-element cell. The chart's
+    one-chorus progression is repeated across the choruses; cycling play-alongs
+    advance one key per chorus. A bar the chart cannot label is ``None``.
     """
     chart = chart_doc.get("chart")
     if not isinstance(chart, dict):
         return [None] * n_bars
 
-    # FiloBass charts store the full per-measure progression plus a period.
+    # FiloBass charts store the full per-measure progression plus a period. The
+    # built forms, not FiloBass, are what this upgrade re-times, so a FiloBass
+    # measure keeps its downbeat chord (one cell per bar) as before.
     if "measures" in chart:
         measures = [m[0] if m else None for m in chart["measures"]]
         period = chart_doc.get("bars_per_chorus") or len(measures)
         one_chorus = measures[:period] if period else measures
         if not one_chorus:
             return [None] * n_bars
-        return [one_chorus[b % len(one_chorus)] for b in range(n_bars)]
+        return [_as_cell(one_chorus[b % len(one_chorus)]) for b in range(n_bars)]
 
-    # Coverage charts: either a single-key bar list or a 12-key cycling form.
+    # Coverage / volume-form charts: a single-key bar list or a 12-key cycling
+    # form. A bar entry may be a single label or a list of sub-bar labels.
     if chart.get("cycling") or "keys" in chart:
         keys = chart.get("keys", {})
         key_order = list(keys.keys())
@@ -836,17 +858,30 @@ def chart_bar_labels(chart_doc: dict, n_bars: int) -> list[str | None]:
             return [None] * n_bars
         per_key = {k: list(v) for k, v in keys.items()}
         bpc = len(per_key[key_order[0]])
-        labels: list[str | None] = []
+        cells: list[list[str] | None] = []
         for b in range(n_bars):
             chorus = b // bpc if bpc else 0
             key = key_order[chorus % len(key_order)]
-            labels.append(per_key[key][b % bpc])
-        return labels
+            cells.append(_as_cell(per_key[key][b % bpc]))
+        return cells
 
     bars = chart.get("bars")
     if bars:
-        return [bars[b % len(bars)] for b in range(n_bars)]
+        return [_as_cell(bars[b % len(bars)]) for b in range(n_bars)]
     return [None] * n_bars
+
+
+def chart_bar_labels(chart_doc: dict, n_bars: int) -> list[str | None]:
+    """A per-bar chord-label sequence from a derived chart JSON document.
+
+    The returned list has ``n_bars`` entries, one representative label per
+    detected bar (the chord sounding on the bar's downbeat), formed by repeating
+    the chart's one-chorus progression. A bar the chart cannot label is ``None``.
+    Sub-bar harmony (a bar with more than one chord) is carried by
+    :func:`chart_bar_cells`; this keeps one label per bar for callers that want a
+    flat chord-per-bar view.
+    """
+    return [cell[0] if cell else None for cell in chart_bar_cells(chart_doc, n_bars)]
 
 
 def anchor_chart_phase(
@@ -986,12 +1021,28 @@ class ChartAlignment:
     downbeat_beats: list[int]
     choruses: dict[int, int] = field(default_factory=dict)
     anchor_bar: int = 0
+    bar_cells: list[list[str] | None] = field(default_factory=list)
+    beats_per_bar: int = 4
 
     def chord_at_beat(self, beat: float) -> frozenset[int] | None:
-        bar = int(beat // 4)
-        if 0 <= bar < len(self.bar_labels):
-            return chord_to_pitch_classes(self.bar_labels[bar])
-        return None
+        bpb = self.beats_per_bar or 4
+        bar = int(beat // bpb)
+        cells = self.bar_cells or [
+            [label] if label else None for label in self.bar_labels
+        ]
+        if not (0 <= bar < len(cells)):
+            return None
+        cell = cells[bar]
+        if not cell:
+            return None
+        # Sub-bar harmonic rhythm: the bar's chords divide it evenly, so the
+        # chord in force at this beat is picked by the fractional position
+        # through the bar (0 for the downbeat chord, up to the last sub-bar one).
+        frac = (beat / bpb) - bar
+        if frac < 0.0:
+            frac = 0.0
+        idx = min(int(frac * len(cell)), len(cell) - 1)
+        return chord_to_pitch_classes(cell[idx])
 
 
 def align_chart(
@@ -1011,13 +1062,16 @@ def align_chart(
     repeated across the bars and labelled per bar. The returned alignment also
     carries the integer beat index of each downbeat and a chorus number per bar
     (counted from the anchor), ready for the tokenizer's ``CHORD`` / ``CHORUS``
-    tokens.
+    tokens. A bar whose built form changes harmony mid-bar carries a multi-chord
+    cell (see :func:`chart_bar_cells`), so the alignment keeps both the per-bar
+    downbeat label and the full sub-bar cells.
     """
     downbeats = np.asarray(downbeats_s, dtype=np.float64)
     n_bars = len(downbeats)
     anchor = max(0, min(int(anchor_bar), n_bars))
-    form_labels = chart_bar_labels(chart_doc, n_bars - anchor)
-    bar_labels: list[str | None] = [None] * anchor + form_labels
+    form_cells = chart_bar_cells(chart_doc, n_bars - anchor)
+    bar_cells: list[list[str] | None] = [None] * anchor + form_cells
+    bar_labels: list[str | None] = [cell[0] if cell else None for cell in bar_cells]
     bpc = chart_doc.get("bars_per_chorus")
     downbeat_beats = [int(round(x)) for x in seconds_to_beats(downbeats, beats_s)] if n_bars else []
     choruses: dict[int, int] = {}
@@ -1031,6 +1085,8 @@ def align_chart(
         downbeat_beats=downbeat_beats,
         choruses=choruses,
         anchor_bar=anchor,
+        bar_cells=bar_cells,
+        beats_per_bar=beats_per_bar,
     )
 
 
@@ -1081,15 +1137,24 @@ def build_score(
         parts["piano"] = piano_notes
 
     chords: dict[int, str] = {}
-    for bar, label in enumerate(alignment.bar_labels):
-        if label is None or bar >= len(alignment.downbeat_beats):
+    bpb = alignment.beats_per_bar or 4
+    cells = alignment.bar_cells or [
+        [label] if label else None for label in alignment.bar_labels
+    ]
+    for bar, cell in enumerate(cells):
+        if not cell or bar >= len(alignment.downbeat_beats):
             continue
-        band_label = to_band_chord_label(label)
-        if band_label is None:
-            continue
-        beat = alignment.downbeat_beats[bar]
-        if 0 <= beat:
-            chords[beat] = band_label
+        base = alignment.downbeat_beats[bar]
+        k = len(cell)
+        for j, label in enumerate(cell):
+            band_label = to_band_chord_label(label)
+            if band_label is None:
+                continue
+            # Sub-bar chords divide the bar evenly; place each at its beat so a
+            # mid-bar chord change emits its own CHORD token.
+            beat = base + int(round(j * bpb / k))
+            if 0 <= beat:
+                chords[beat] = band_label
 
     choruses: dict[int, int] = {}
     max_chorus = config.max_choruses - 1 if config.max_choruses else None

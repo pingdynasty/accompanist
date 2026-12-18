@@ -97,6 +97,54 @@ def test_build_tier1_chart_routes_filobass_to_verified(tmp_path: Path):
 
 
 # ---------------------------------------------------------------------------
+# Upgraded (sub-bar) harmonic rhythm for the complex tier-1 forms.
+# ---------------------------------------------------------------------------
+def test_upgraded_bars_transposes_and_subdivides():
+    # Jazz blues in F (key_pc 5): bar 8 is the iii-VI (Am7 D7) turnaround cell.
+    bars = charts.upgraded_bars(charts.JAZZ_BLUES_FORM, 5)
+    assert bars[0] == "F7"
+    assert bars[7] == ["Am7", "D7"]
+    assert bars[10] == ["F7", "D7"]
+    assert bars[11] == ["Gm7", "C7"]
+    assert len(bars) == 12
+
+
+def test_vol42_blues_gets_jazz_blues_upgrade(tmp_path: Path):
+    c = charts.build_tier1_chart(_trk(42, "vol_042/x - 08 - F.mp3"), tmp_path)
+    assert c.form == "blues_major" and c.key == "F" and c.bars_per_chorus == 12
+    assert "upgraded:jazz_blues" in c.source
+    bars = c.chart["bars"]
+    # The turnaround/ii-V bars carry two chords each (sub-bar harmonic rhythm).
+    assert bars[7] == ["Am7", "D7"]
+    assert bars[11] == ["Gm7", "C7"]
+
+
+def test_non_vol42_blues_stays_coarse(tmp_path: Path):
+    # A plain blues in another volume keeps the one-chord-per-bar basic form.
+    c = charts.build_tier1_chart(_trk(2, "vol_002/04 - Slow Blues In F.mp3"), tmp_path)
+    assert c.form == "blues_major" and "upgraded" not in c.source
+    assert all(isinstance(bar, str) for bar in c.chart["bars"])
+
+
+def test_rhythm_changes_gets_bebop_upgrade(tmp_path: Path):
+    c = charts.build_tier1_chart(_trk(47, "vol_047/01 - Bb Rhytm.mp3"), tmp_path)
+    assert c.form == "rhythm_changes" and c.key == "Bb" and c.bars_per_chorus == 32
+    assert "upgraded:rhythm_changes_bebop" in c.source
+    bars = c.chart["bars"]
+    # A-section bars change harmony mid-bar (I-VI | ii-V in Bb).
+    assert bars[0] == ["Bbmaj7", "G7"]
+    assert bars[1] == ["Cm7", "F7"]
+    # The bridge stays one dominant held two bars (III7 ... = D7 in Bb).
+    assert bars[16] == "D7" and bars[17] == "D7"
+
+
+def test_minor_blues_not_upgraded(tmp_path: Path):
+    c = charts.build_tier1_chart(_trk(57, "vol_057/03 - D Minor Blues.mp3"), tmp_path)
+    assert c.form == "blues_minor" and "upgraded" not in c.source
+    assert all(isinstance(bar, str) for bar in c.chart["bars"])
+
+
+# ---------------------------------------------------------------------------
 # Dataset assembly + quality gate.
 # ---------------------------------------------------------------------------
 def _setup_derived(tmp_path: Path):

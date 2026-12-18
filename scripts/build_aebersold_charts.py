@@ -79,6 +79,122 @@ TIER1_VOLUME_FORM: dict[int, str] = {
 # dominant-seventh vamp.
 DOMINANT_WORKOUT_VOLUMES = {84}
 
+# ---------------------------------------------------------------------------
+# Upgraded (sub-bar) harmonic rhythm for the complex tier-1 forms.
+# ---------------------------------------------------------------------------
+# The default one-chord-per-bar forms in :mod:`accompanist.charts` are too coarse
+# for the bebop blues (Vol 42 "Blues in All Keys") and the bebop rhythm changes
+# (Vol 47 "'I Got Rhythm' changes in all keys", and the Vol 16 rhythm-changes
+# track): those rhythm sections change harmony twice a bar in the turnaround and
+# ii-V bars, so a one-chord-per-bar chart disagrees with the bass across half of
+# those bars. Each upgraded form is a transposable scale-degree progression (I=0,
+# bII=1, ii=2, bIII=3, III=4, IV=5, bV=6, V=7, bVI=8, VI=9, bVII=10, VII=11) in
+# which a bar is either a single ``(degree, quality)`` chord or a list of chords
+# that subdivide the bar evenly. They are verified against the Jazz Harmony
+# Treebank (``$DATA_DIR/jht``) lead sheets cited below, and the gain is confirmed
+# per track by re-measuring bass chord-tone agreement (see the tier-1 report).
+# The basic forms in charts.py are unchanged, so tier 0 and the synthetic render
+# pipeline are untouched; only these named tier-1 forms are re-timed.
+
+# Bebop/jazz 12-bar blues, grounded in JHT "Bags' Groove" (F): the iii-VI in bar
+# 8, the ii-V in bars 9-10 and the I-VI | ii-V turnaround in bars 11-12.
+JAZZ_BLUES_FORM: tuple[object, ...] = (
+    (0, "7"), (5, "7"), (0, "7"), (0, "7"),
+    (5, "7"), (5, "7"), (0, "7"), [(4, "m7"), (9, "7")],
+    (2, "m7"), (7, "7"), [(0, "7"), (9, "7")], [(2, "m7"), (7, "7")],
+)
+
+# Bebop 32-bar AABA rhythm changes, A section grounded in JHT "Anthropology"
+# (Bb): two chords a bar through the A sections (I VI | ii V | iii VI | ii V |
+# v I7 | IV bVII | iii VI | ii V); the bridge is the III-VI-II-V dominant cycle,
+# one chord held two bars, as in the basic form.
+_RC_A: tuple[object, ...] = (
+    [(0, "maj7"), (9, "7")], [(2, "m7"), (7, "7")],
+    [(4, "m7"), (9, "7")], [(2, "m7"), (7, "7")],
+    [(7, "m7"), (0, "7")], [(5, "7"), (10, "7")],
+    [(4, "m7"), (9, "7")], [(2, "m7"), (7, "7")],
+)
+_RC_BRIDGE: tuple[object, ...] = (
+    (4, "7"), (4, "7"), (9, "7"), (9, "7"),
+    (2, "7"), (2, "7"), (7, "7"), (7, "7"),
+)
+RHYTHM_CHANGES_BEBOP_FORM: tuple[object, ...] = _RC_A + _RC_A + _RC_BRIDGE + _RC_A
+
+# Upgrade-form name -> its transposable degree spec.
+UPGRADED_FORMS: dict[str, tuple[object, ...]] = {
+    "jazz_blues": JAZZ_BLUES_FORM,
+    "rhythm_changes_bebop": RHYTHM_CHANGES_BEBOP_FORM,
+}
+
+# Volumes whose "Blues in All Keys" tracks are the bebop/jazz blues (Vol 42),
+# not a plain blues; only these get the jazz-blues upgrade.
+JAZZ_BLUES_VOLUMES = {42}
+
+
+def _degree_name(degree: int, quality: str, key_pc: int) -> str:
+    """MMA chord name for a scale degree in a key (matching chart_bar_names)."""
+    return f"{NOTE_NAMES[(degree + key_pc) % 12]}{quality}"
+
+
+def upgraded_bars(spec: tuple[object, ...], key_pc: int) -> list[object]:
+    """One chorus of an upgraded form in a key: a str or sub-bar list per bar."""
+    bars: list[object] = []
+    for entry in spec:
+        if isinstance(entry, list):
+            bars.append([_degree_name(d, q, key_pc) for d, q in entry])
+        else:
+            d, q = entry
+            bars.append(_degree_name(d, q, key_pc))
+    return bars
+
+
+def _tier1_upgrade_name(track_chart: TrackChart, volume: int) -> str | None:
+    """Which upgraded form, if any, a resolved tier-1 chart should re-time to.
+
+    Rhythm-changes tracks (Vol 47 and the Vol 16 rhythm-changes track) take the
+    bebop A-section harmonic rhythm; the Vol 42 "Blues in All Keys" bebop blues
+    takes the jazz blues. A plain blues (a slow or straight blues in another
+    volume) keeps the basic one-chord-per-bar form, where it already agrees.
+    """
+    if track_chart.status != "resolved":
+        return None
+    if track_chart.form == "rhythm_changes":
+        return "rhythm_changes_bebop"
+    if track_chart.form == "blues_major" and volume in JAZZ_BLUES_VOLUMES:
+        return "jazz_blues"
+    return None
+
+
+def apply_tier1_upgrade(track_chart: TrackChart, volume: int) -> TrackChart:
+    """Re-time a resolved tier-1 chart to its upgraded sub-bar form, in place.
+
+    Rebuilds the chart's bars (single-key) or every key's bars (12-key cycling)
+    from the upgraded degree spec, keeping the same chorus length. A chart with
+    no upgrade (or unresolved, or a FiloBass measures chart) is returned
+    unchanged.
+    """
+    name = _tier1_upgrade_name(track_chart, volume)
+    chart = track_chart.chart
+    if name is None or not isinstance(chart, dict):
+        return track_chart
+    spec = UPGRADED_FORMS[name]
+    if chart.get("cycling"):
+        track_chart.chart = {
+            "cycling": True,
+            "keys": {NOTE_NAMES[pc]: upgraded_bars(spec, pc) for pc in range(12)},
+        }
+    elif "bars" in chart:
+        key_pc = track_chart.key_pc if track_chart.key_pc is not None else 0
+        track_chart.chart = {"cycling": False, "bars": upgraded_bars(spec, key_pc)}
+    else:
+        return track_chart
+    track_chart.bars_per_chorus = len(spec)
+    track_chart.source = f"{track_chart.source}+upgraded:{name}"
+    track_chart.note = (
+        f"{track_chart.note}; " if track_chart.note else ""
+    ) + f"harmonic rhythm upgraded to {name} (sub-bar turnaround/ii-V)"
+    return track_chart
+
 # Pitch class of each key name the title parser may produce.
 _KEY_PC = {name: pc for pc, name in enumerate(NOTE_NAMES)}
 _KEY_PC.update({"C#": 1, "D#": 3, "F#": 6, "G#": 8, "A#": 10})
@@ -345,7 +461,19 @@ def _resolved_standard_chart(base: TrackChart, form: str, cycling: bool) -> None
 
 
 def build_tier1_chart(track: dict, data_dir: Path) -> TrackChart:
-    """Build a tier-1 chart for one track.
+    """Build a tier-1 chart for one track, with upgraded harmonic rhythm.
+
+    Resolves the chart as :func:`_build_tier1_chart_raw` does, then re-times the
+    complex built forms (bebop blues for Vol 42, bebop rhythm changes for the
+    rhythm-changes tracks) to their sub-bar harmonic rhythm via
+    :func:`apply_tier1_upgrade`. FiloBass, dominant-vamp and plain-blues charts
+    pass through unchanged.
+    """
+    return apply_tier1_upgrade(_build_tier1_chart_raw(track, data_dir), track["volume"])
+
+
+def _build_tier1_chart_raw(track: dict, data_dir: Path) -> TrackChart:
+    """Resolve a tier-1 chart from form + key (before any harmonic-rhythm upgrade).
 
     A track that carries a tier-0 ``why`` tag keeps the authoritative tier-0
     chart: a FiloBass-verified track uses its hand-checked FiloBass MusicXML

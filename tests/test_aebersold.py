@@ -187,6 +187,59 @@ def test_chart_bar_labels_unresolved_is_none():
     assert A.chart_bar_labels({"chart": None}, 3) == [None, None, None]
 
 
+# ---------------------------------------------------------------------------
+# Sub-bar harmonic rhythm (upgraded complex forms).
+# ---------------------------------------------------------------------------
+def test_chart_bar_cells_mixes_single_and_sub_bar():
+    doc = {"chart": {"cycling": False, "bars": ["F7", ["Am7", "D7"], "Gm7"]}}
+    cells = A.chart_bar_cells(doc, 4)
+    assert cells == [["F7"], ["Am7", "D7"], ["Gm7"], ["F7"]]
+    # chart_bar_labels keeps the downbeat chord of each bar.
+    assert A.chart_bar_labels(doc, 4) == ["F7", "Am7", "Gm7", "F7"]
+
+
+def test_align_chart_chord_at_beat_picks_sub_bar_chord():
+    beats = np.arange(0.0, 8.0, 0.5)  # 0.5 s/beat, 4 beats/bar
+    downbeats = np.array([0.0, 2.0])
+    # Bar 0 changes harmony mid-bar: Am7 (first half) then D7 (second half).
+    doc = {"bars_per_chorus": 2, "chart": {"cycling": False, "bars": [["Am7", "D7"], "Gm7"]}}
+    al = A.align_chart(doc, downbeats, beats)
+    assert al.bar_cells == [["Am7", "D7"], ["Gm7"]]
+    # Beat 0-1 -> Am7 pcs {9,0,4,7}; beat 2-3 -> D7 pcs {2,6,9,0}.
+    assert al.chord_at_beat(0.0) == A.chord_to_pitch_classes("Am7")
+    assert al.chord_at_beat(1.9) == A.chord_to_pitch_classes("Am7")
+    assert al.chord_at_beat(2.0) == A.chord_to_pitch_classes("D7")
+    assert al.chord_at_beat(3.5) == A.chord_to_pitch_classes("D7")
+
+
+def test_build_score_emits_two_chords_for_sub_bar():
+    beats = np.arange(0.0, 8.0, 0.5)
+    downbeats = np.array([0.0, 2.0])
+    doc = {"bars_per_chorus": 2, "chart": {"cycling": False, "bars": [["Am7", "D7"], "Gm7"]}}
+    al = A.align_chart(doc, downbeats, beats)
+    bass = [A.TNote(45, 0.0, 0.5), A.TNote(50, 1.0, 1.5)]
+    score, cfg = A.build_score(bass, [], beats, al)
+    # Bar 0 downbeat at beat 0 -> first chord; mid-bar at beat 2 -> second chord;
+    # bar 1 downbeat at beat 4 -> its single chord.
+    assert score.chords[0] == "Am7"
+    assert score.chords[2] == "D7"
+    assert score.chords[4] == "Gm7"
+    Tokenizer(cfg).encode_parts_ids(score)  # must round-trip
+
+
+def test_sub_bar_chord_tone_rate_improves_over_coarse_chart():
+    # A bass that plays A on the bar's first half and D on its second half agrees
+    # fully with a sub-bar Am7|D7 chart but only half with a whole-bar Am7 chart.
+    beats = np.arange(0.0, 6.0, 0.5)
+    downbeats = np.array([0.0, 2.0])
+    notes = [A.TNote(57, 0.0, 0.5), A.TNote(62, 1.0, 1.5)]  # A3 then D4
+    coarse = {"bars_per_chorus": 2, "chart": {"cycling": False, "bars": ["Am7", "Am7"]}}
+    fine = {"bars_per_chorus": 2, "chart": {"cycling": False, "bars": [["Am7", "D7"], "Am7"]}}
+    r_coarse = A.chord_tone_rate(notes, beats, A.align_chart(coarse, downbeats, beats))
+    r_fine = A.chord_tone_rate(notes, beats, A.align_chart(fine, downbeats, beats))
+    assert r_fine["rate"] > r_coarse["rate"]
+
+
 def test_align_chart_sets_choruses_and_downbeat_beats():
     beats = np.arange(0.0, 8.0, 0.5)  # 0.5 s per beat
     downbeats = np.array([0.0, 2.0, 4.0, 6.0])  # every 4 beats
