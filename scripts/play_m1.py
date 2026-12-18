@@ -73,6 +73,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--out", default=None, help="output MIDI path (default: ./m1-demo.mid)"
     )
+    parser.add_argument(
+        "--log",
+        nargs="?",
+        const="",
+        default=None,
+        help=(
+            "write the per-tick timeline (heard/done/frame) as JSONL; with no "
+            "value, beside the output MIDI as .timeline.jsonl (default: off)"
+        ),
+    )
     return parser
 
 
@@ -97,15 +107,22 @@ def main(argv: list[str] | None = None) -> int:
     )
     out = _output_path(args.out)
 
+    if args.log is None:
+        log_path: Path | None = None
+    elif args.log == "":
+        log_path = out.with_suffix(".timeline.jsonl")
+    else:
+        log_path = Path(args.log)
+
     live = live_enabled() and args.performer is None
     if live:
         print("LIVE_MIDI: opening virtual ports; play when the count-in ends.")
-        recording = run_session(settings)
+        recording = run_session(settings, log_path=log_path)
     else:
         performer = args.performer or DEFAULT_PERFORMER
         if live_enabled():
             print(f"LIVE_MIDI set but --performer {performer!r} given: running offline.")
-        recording = run_session(settings, performer=performer)
+        recording = run_session(settings, performer=performer, log_path=log_path)
 
     path = write_recording(recording, out)
     print(
@@ -117,6 +134,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  accompaniment:     {len(recording.accompaniment)}")
     print(f"  MIDI:              {path}")
     print(f"  sidecar:           {path.with_suffix('.json')}")
+    if log_path is not None:
+        print(f"  timeline:          {log_path}")
     return 0
 
 

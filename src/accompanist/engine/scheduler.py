@@ -24,6 +24,7 @@ from pathlib import Path
 from accompanist.tokenizer import Note, Tokenizer, TokenizerConfig
 
 from .clock import Clock, SimulatedClock
+from .conductor import Conductor
 from .events import (
     MidiMessage,
     PerformerEvent,
@@ -31,6 +32,7 @@ from .events import (
     notes_to_messages,
 )
 from .responder import Responder, ResponderContext
+from .timeline import EmittedNote, TimelineLog
 
 __all__ = ["SchedulerResult", "Scheduler"]
 
@@ -102,8 +104,17 @@ class Scheduler:
         performer: PerformerInput,
         responder: Responder,
         num_ticks: int | None = None,
+        *,
+        conductor: Conductor | None = None,
+        timeline: TimelineLog | None = None,
     ) -> SchedulerResult:
-        """Schedule ``responder`` against ``performer`` and return the output."""
+        """Schedule ``responder`` against ``performer`` and return the output.
+
+        When ``timeline`` is given, each tick's heard performer events, emitted
+        accompaniment and (when ``conductor`` is given) the frame are logged; the
+        logging only reads engine state, so the output notes and their timing are
+        the same as a run without it.
+        """
         messages = self._coerce_input(performer)
         spb = self.config.steps_per_beat
 
@@ -135,11 +146,16 @@ class Scheduler:
 
         for t in range(num_ticks):
             self.clock.wait_until(t)
+            heard_now: list[PerformerEvent] = []
             for pitch, vel in sorted(onsets_by_tick.get(t, [])):
-                history.append(PerformerEvent("note_on", t, pitch, vel))
+                event = PerformerEvent("note_on", t, pitch, vel)
+                history.append(event)
+                heard_now.append(event)
                 active[pitch] = t
             for pitch in sorted(offsets_by_tick.get(t, [])):
-                history.append(PerformerEvent("note_off", t, pitch))
+                event = PerformerEvent("note_off", t, pitch)
+                history.append(event)
+                heard_now.append(event)
                 active.pop(pitch, None)
 
             context = ResponderContext(
@@ -149,6 +165,7 @@ class Scheduler:
                 active_pitches=frozenset(active),
             )
             emit_tick = t + self.response_latency_ticks
+            emitted_now: list[EmittedNote] = []
             for out_note in responder.respond(context) or []:
                 pitch = _clamp_pitch(out_note.pitch, self.config)
                 velocity = max(1, min(127, out_note.velocity))
@@ -157,6 +174,16 @@ class Scheduler:
                     MidiMessage("note_on", pitch, velocity, emit_tick / spb)
                 )
                 pending_offsets.append((emit_tick + duration, pitch))
+                if timeline is not None:
+                    emitted_now.append(
+                        EmittedNote(pitch, velocity, duration, emit_tick)
+                    )
+
+            if timeline is not None:
+                frame = conductor.frame_at(t) if conductor is not None else None
+                timeline.record(
+                    tick=t, heard=heard_now, done=emitted_now, frame=frame
+                )
 
         for off_tick, pitch in pending_offsets:
             output.append(MidiMessage("note_off", pitch, 0, off_tick / spb))
