@@ -14,20 +14,21 @@
 # The staged schedule (design Decision 3) is pretrain -> coupled -> real
 # fine-tune. It is driven ACROSS CYCLES by resuming this run against successive
 # stage splits rather than by one config: point `dataset` at the stage's build
-# output (stage (a) MMA-empty-performer pretrain here), run to the cycle cap,
-# then in a later cycle repoint `dataset` at the stage (b) coupled split
-# ($RUNS_DIR/m2_band_full/stage_b/train) and the stage (c) real-source split
-# ($RUNS_DIR/m2_band_full/stage_c/train) and continue with --resume from the
-# latest checkpoint. Capacity stays at the M1 size to start; raise
-# d_model/n_layers only if the pretrain visibly underfits (design Decision 1).
+# output, run to the cycle cap, then in a later cycle repoint `dataset` at the
+# next stage's split and continue with --resume from the latest checkpoint. The
+# run is now on stage (b) (Weimar-over-MMA performer-coupled band); stage (a)
+# MMA-empty-performer pretrain ran to the cap in cycle 19. Next is the stage (c)
+# real-source split ($RUNS_DIR/m2_band_full/stage_c/train). Capacity stays at the
+# M1 size to start; raise d_model/n_layers only if the pretrain visibly underfits
+# (design Decision 1).
 model = "m2"
 steps = 2000000
 seed = 0
 
 # Trainer extras (see accompanist.training.trainer.M2Trainer / M1Trainer).
-# Stage (a) pretrain split; repoint at $RUNS_DIR/m2_band_full/<stage>/train across
-# cycles (stage_b, then stage_c) and continue the run with --resume.
-dataset = "$RUNS_DIR/m2_band_full/stage_a/train"
+# Stage (b) coupled split; repoint at $RUNS_DIR/m2_band_full/<stage>/train across
+# cycles (next stage_c) and continue the run with --resume.
+dataset = "$RUNS_DIR/m2_band_full/stage_b/train"
 device = "mps"
 position = "rotary"
 d_model = 256
