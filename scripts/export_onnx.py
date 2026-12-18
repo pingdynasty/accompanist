@@ -1,24 +1,31 @@
-"""Export the M1 causal model to ONNX and optionally verify equivalence (DEL8).
+"""Export a trained causal model to ONNX and optionally verify equivalence (DEL8).
 
-Two sources:
+Handles both model families, routing on the model's position encoding.
 
-* ``--checkpoint PATH`` exports a trained M1 checkpoint (the trained-model torch
+Sources:
+
+* ``--checkpoint PATH`` exports a trained checkpoint (the trained-model torch
   archive the training runner writes), carrying its tokenizer config, training
-  window and key into the sidecar.
-* ``--fixture`` builds a tiny M1 model in memory from a small synthetic duet (no
-  ``$DATA_DIR``, GPU or network) and exports it, so the whole export path can be
-  exercised end to end without a trained checkpoint.
+  window and key into the sidecar. An M1 (learned-absolute) checkpoint exports its
+  full forward; an M2 (rotary band) checkpoint exports its per-step cached forward.
+* ``--fixture`` builds a tiny M1 model in memory from a small synthetic duet and
+  exports it. ``--m2-fixture`` builds a tiny rotary band model in memory and
+  exports it. Neither needs ``$DATA_DIR``, a GPU or the network, so the whole
+  export path can be exercised end to end without a trained checkpoint.
 
-With ``--verify`` the script loads the exported model back through
-:func:`accompanist.onnx_infer.load_onnx_accompanist` and confirms it reproduces
-the PyTorch model's output tokens on the DEL6 scripted stimuli over the faithful
-training window, which is the DEL8 done-when (same output tokens as PyTorch).
+With ``--verify`` the script loads the exported model back and confirms it
+reproduces the PyTorch model's output tokens, which is the DEL8 done-when. For M1
+that is the decoded accompaniment on the DEL6 scripted stimuli; for M2 that is the
+grammar-constrained band decode across all parts under the fixed decode seed.
 
 Examples::
 
     python scripts/export_onnx.py --checkpoint "$RUNS_DIR/m1-001/checkpoints/step_078284.ckpt" \
         --out "$RUNS_DIR/m1-001/m1.onnx" --verify
+    python scripts/export_onnx.py --checkpoint "$RUNS_DIR/m2-band-002/checkpoints/latest.ckpt" \
+        --out "$RUNS_DIR/m2-band-002/m2.onnx" --verify
     python scripts/export_onnx.py --fixture --out /tmp/m1_fixture.onnx --verify
+    python scripts/export_onnx.py --m2-fixture --out /tmp/m2_fixture.onnx --verify
 """
 
 from __future__ import annotations
@@ -29,28 +36,34 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from accompanist.dataset import write_dataset  # noqa: E402
+from accompanist.dataset import (
+    tokenizer_config_from_dict,  # noqa: E402
+    write_dataset,  # noqa: E402
+)
 from accompanist.duet import pair_ids  # noqa: E402
-from accompanist.eval import TrainedAccompanist, load_checkpoint  # noqa: E402
+from accompanist.eval import TrainedAccompanist  # noqa: E402
+from accompanist.eval.band import TrainedBand, load_band_checkpoint  # noqa: E402
+from accompanist.eval.m2 import standard_chart_expectations  # noqa: E402
 from accompanist.eval.scripted import scripted_performances  # noqa: E402
 from accompanist.eval.theory import Key  # noqa: E402
 from accompanist.onnx_export import (  # noqa: E402
-    export_checkpoint,
     export_net,
     load_m1_checkpoint,
+    load_trained_net,
     max_logit_diff,
 )
-from accompanist.onnx_infer import load_onnx_accompanist  # noqa: E402
-from accompanist.tokenizer import Note, Tokenizer, TokenizerConfig  # noqa: E402
+from accompanist.onnx_infer import (  # noqa: E402
+    load_onnx_accompanist,
+    load_onnx_band,
+)
+from accompanist.tokenizer import Note, Tokenizer, TokenizerConfig, Vocabulary  # noqa: E402
+
+_M2_PART_NAMES = ("performer", "bass", "piano", "drums", "melodic")
+_M2_CHORD_LABELS = ("C7", "F7", "G7", "Dm7", "Cmaj7", "Cm7", "Fm7")
 
 
 def _build_fixture_net(tmp_dir: Path, steps: int):
-    """Train a tiny M1 model on a synthetic duet and return it ready to export.
-
-    Mirrors the shape of a real M1 checkpoint (a learned-absolute causal model and
-    its tokenizer/seq-len/key metadata) at a size that trains in a second or two on
-    CPU, so ``--fixture`` needs no dataset, GPU or network.
-    """
+    """Train a tiny M1 model on a synthetic duet and return it ready to export."""
     from accompanist.training import TrainConfig
     from accompanist.training.trainer import M1Trainer
 
@@ -86,8 +99,67 @@ def _build_fixture_net(tmp_dir: Path, steps: int):
     return net, model_config, payload
 
 
-def _verify(net, exported, config, key) -> int:
-    """Compare the PyTorch and ONNX decode on the scripted stimuli; report."""
+def _build_m2_fixture(tmp_dir: Path):
+    """Build a tiny rotary band model in memory and save it in the trained format.
+
+    A fixed-seed untrained net is enough to exercise the export path end to end; it
+    is not musical, but both backends read the same weights so --verify checks a
+    faithful export, not quality.
+    """
+    import torch
+
+    config = TokenizerConfig(
+        steps_per_beat=4,
+        beats_per_bar=4,
+        num_voices=4,
+        chord_labels=_M2_CHORD_LABELS,
+        max_choruses=4,
+        part_names=_M2_PART_NAMES,
+    )
+    from accompanist.model import ModelConfig, build_model
+
+    vocab_size = len(Vocabulary(config))
+    model_config = ModelConfig(
+        vocab_size=vocab_size,
+        d_model=16,
+        n_layers=2,
+        n_heads=2,
+        d_ff=32,
+        max_seq_len=128,
+        position="rotary",
+    )
+    net = build_model(model_config, seed=0)
+    tokenizer = {
+        "steps_per_beat": config.steps_per_beat,
+        "beats_per_bar": config.beats_per_bar,
+        "num_voices": config.num_voices,
+        "min_pitch": config.min_pitch,
+        "max_pitch": config.max_pitch,
+        "velocity_bins": config.velocity_bins,
+        "microtiming_bins": config.microtiming_bins,
+        "chord_labels": list(config.chord_labels),
+        "max_choruses": config.max_choruses,
+        "part_names": list(config.part_names),
+        "ticks_per_beat": config.ticks_per_beat,
+    }
+    ckpt = tmp_dir / "m2_fixture.ckpt"
+    torch.save(
+        {
+            "format": "accompanist-model-v1",
+            "tokenizer": tokenizer,
+            "model": model_config.as_dict(),
+            "state_dict": net.state_dict(),
+            "key": {"tonic": 0, "mode": "major"},
+            "train_seq_len": 128,
+        },
+        ckpt,
+    )
+    net, model_config, payload = load_trained_net(ckpt)
+    return ckpt, net, model_config, payload
+
+
+def _verify_m1(net, exported, config, key) -> int:
+    """Compare the PyTorch and ONNX M1 decode on the scripted stimuli; report."""
     loaded = load_onnx_accompanist(exported.onnx_path)
     train_seq_len = exported.meta.get("train_seq_len")
     pt_adapter = TrainedAccompanist(
@@ -110,7 +182,6 @@ def _verify(net, exported, config, key) -> int:
         mismatches += not ok
         print(f"  {perf.name:16s} notes={len(pt_notes):3d} equal={ok}")
 
-    # One numeric fidelity reading over a representative window.
     import torch
 
     from accompanist.onnx_infer import OnnxCausalModel
@@ -126,14 +197,53 @@ def _verify(net, exported, config, key) -> int:
     return 0
 
 
+def _verify_m2(ckpt_path: Path, exported, config) -> int:
+    """Compare the PyTorch and ONNX band decode across all parts; report."""
+    pt_band = load_band_checkpoint(ckpt_path).model
+    onnx_band = load_onnx_band(exported.onnx_path).model
+    if not isinstance(onnx_band, TrainedBand):
+        print("verify: ONNX band did not load as a TrainedBand")
+        return 1
+
+    def signature(score):
+        return {
+            part: [(n.pitch, round(n.start, 6), round(n.end, 6), n.velocity) for n in notes]
+            for part, notes in sorted(score.parts.items())
+        }
+
+    mismatches = 0
+    charts = ["ii_V_I", "blues_major"]
+    for band in (pt_band, onnx_band):
+        band.max_bars = 4
+        band.seed = 0
+    for name in charts:
+        chart = standard_chart_expectations([name], [0], choruses=1)[0]
+        pt_score = pt_band.accompany_chart(chart, config, None)
+        onnx_score = onnx_band.accompany_chart(chart, config, None)
+        ok = signature(pt_score) == signature(onnx_score)
+        mismatches += not ok
+        parts = ",".join(f"{p}:{len(n)}" for p, n in sorted(pt_score.parts.items()))
+        print(f"  {name:12s} parts[{parts}] equal={ok}")
+    if mismatches:
+        print(f"verify: FAILED, {mismatches} charts differ")
+        return 1
+    print(f"verify: OK, all {len(charts)} charts match PyTorch band output tokens")
+    return 0
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Export the M1 model to ONNX.")
+    parser = argparse.ArgumentParser(description="Export a trained model to ONNX.")
     source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("--checkpoint", help="trained M1 checkpoint to export")
+    source.add_argument("--checkpoint", help="trained checkpoint to export (M1 or M2)")
     source.add_argument(
         "--fixture",
         action="store_true",
         help="build and export a tiny in-repo M1 model (no dataset/GPU/network)",
+    )
+    source.add_argument(
+        "--m2-fixture",
+        action="store_true",
+        help="build and export a tiny in-repo M2 band model (no dataset/GPU/network)",
     )
     parser.add_argument("--out", required=True, help="output .onnx path")
     parser.add_argument(
@@ -160,16 +270,49 @@ def main(argv: list[str] | None = None) -> int:
     out = Path(args.out)
 
     if args.checkpoint:
-        exported = export_checkpoint(args.checkpoint, out, opset=opset)
+        ckpt = Path(args.checkpoint)
+        net, model_config, payload = load_trained_net(ckpt)
+        exported = export_net(
+            net,
+            model_config,
+            out,
+            tokenizer_meta=payload["tokenizer"],
+            train_seq_len=payload.get("train_seq_len"),
+            key=payload.get("key"),
+            chord=payload.get("chord"),
+            opset=opset,
+            source=ckpt.name,
+        )
         print(f"export_onnx: wrote {exported.onnx_path} (+ {exported.meta_path.name})")
         if args.verify:
-            net, _, payload = load_m1_checkpoint(args.checkpoint)
-            config = load_checkpoint(args.checkpoint).config
+            config = tokenizer_config_from_dict(payload["tokenizer"])
             key = Key(**payload["key"]) if payload.get("key") else None
-            return _verify(net, exported, config, key)
+            if model_config.position == "rotary":
+                return _verify_m2(ckpt, exported, config)
+            return _verify_m1(net, exported, config, key)
         return 0
 
-    # --fixture
+    if args.m2_fixture:
+        with tempfile.TemporaryDirectory() as td:
+            ckpt, net, model_config, payload = _build_m2_fixture(Path(td))
+            exported = export_net(
+                net,
+                model_config,
+                out,
+                tokenizer_meta=payload["tokenizer"],
+                train_seq_len=payload.get("train_seq_len"),
+                key=payload.get("key"),
+                chord=payload.get("chord"),
+                opset=opset,
+                source="m2-fixture",
+            )
+            print(f"export_onnx: wrote {exported.onnx_path} (+ {exported.meta_path.name})")
+            if args.verify:
+                config = tokenizer_config_from_dict(payload["tokenizer"])
+                return _verify_m2(ckpt, exported, config)
+        return 0
+
+    # --fixture (M1)
     with tempfile.TemporaryDirectory() as td:
         net, model_config, payload = _build_fixture_net(Path(td), args.steps)
         exported = export_net(
@@ -185,11 +328,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(f"export_onnx: wrote {exported.onnx_path} (+ {exported.meta_path.name})")
         if args.verify:
-            from accompanist.dataset import tokenizer_config_from_dict
-
             config = tokenizer_config_from_dict(payload["tokenizer"])
             key = Key(**payload["key"]) if payload.get("key") else None
-            return _verify(net, exported, config, key)
+            return _verify_m1(net, exported, config, key)
     return 0
 
 
