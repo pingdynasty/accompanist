@@ -12,52 +12,71 @@
 #   (likewise --no-stage-a --no-stage-c for stage_b, --no-stage-a --no-stage-b for stage_c)
 #
 # The staged schedule (design Decision 3) is pretrain -> coupled -> real
-# fine-tune. It is driven ACROSS CYCLES by resuming this run against successive
+# fine-tune. It is driven ACROSS CYCLES by resuming a run against successive
 # stage splits rather than by one config: point `dataset` at the stage's build
 # output, run to the stage's budget, then in a later cycle repoint `dataset` at
 # the next stage's split and continue with --resume from the latest checkpoint.
-# The run is now on stage (c), the real-source fine-tune (feel/microtiming):
-# stage (a) MMA-empty-performer pretrain ran to the cap in cycle 19 and stage (b)
-# Weimar-over-MMA performer-coupled band in cycle 20 (step 28601). Stage (c) is a
-# FINE-TUNE on a small real set (1164 real pairs, Groove-dominated), not a
-# from-scratch stage, so it is deliberately BOUNDED: `lr` is lowered to 1e-4 (from
-# the 3e-4 pretrain LR) to adapt real feel without forgetting the harmony/form/
-# coupling learned in stages (a)/(b). The first stage (c) fine-tune (cycle 21) was
-# only ~3 epochs / ~800 steps (28601 -> 29400) and the held-out validation was
-# still gently declining, not plateaued, and the first authoritative score showed
-# the checkpoint underfit; so `steps` now extends the fine-tune by ~10 more epochs
-# (~259 token-coverage steps/epoch at batch 16) to clear that underfitting, still
-# well short of grinding to the wall-clock cap. `val_dataset`/`val_every_steps`
-# log the held-out stage_c validation loss so the best-validation checkpoint can
-# be picked and overfitting (validation turning up) caught, and
-# `checkpoint_every_steps` keeps per-epoch checkpoints across this run.
+# This run is stage (c), the real-source fine-tune (feel/microtiming), now on
+# the Aebersold-THICKENED stage (c): the pre-built Aebersold tier-1 charted real
+# set is folded into stage (c) (build_m2_dataset.py build_stage_c) so the real
+# fine-tune has real jazz-harmony changes to match, the DEL5 lever (a) for the
+# chart-harmony gap (criterion 1 / criterion-2 harmonic) the cycle-24 decode
+# re-score isolated. Stage (a) MMA-empty-performer pretrain ran in cycle 19 and
+# stage (b) Weimar-over-MMA coupled band in cycle 20 (step 28601, m2-band-001).
+# This cycle-25 fine-tune resumes from a COPY of m2-band-001's end-of-stage-b
+# checkpoint step_028601 seeded into a NEW run (m2-band-002), so m2-band-001's
+# step_028601/step_029400 stay read-only and the current DEL5 operating point is
+# preserved. Stage (c) is a FINE-TUNE on a small real set, not a from-scratch
+# stage, so it is deliberately BOUNDED: `lr` stays 1e-4 (down from the 3e-4
+# pretrain LR) to adapt real feel/harmony without forgetting the harmony/form/
+# coupling learned in stages (a)/(b). `steps` bounds it to ~3 epochs over the
+# thickened stage_c_aeb train split (~315 token-coverage steps/epoch at batch 16,
+# ~5.16M train tokens), comparable to the cycle-21/22 operating point and well
+# short of the wall-clock cap; `val_dataset`/`val_every_steps` log the held-out
+# thickened-stage_c validation loss so the best-validation checkpoint can be
+# picked and overfitting (validation turning up) caught, and
+# `checkpoint_every_steps` keeps per-half-epoch checkpoints across this run.
 # Capacity stays at the M1 size (design Decision 1); raise d_model/n_layers only
 # if the pretrain visibly underfits.
+#
+# Build the thickened stage (c) first (CPU-only, offline), preserving the
+# existing stage_c for comparison:
+#   python scripts/build_m2_dataset.py --no-stage-a --no-stage-b \
+#       --out "$RUNS_DIR/m2_band_full/stage_c_aeb"
+# then seed the new run from a copy of the stage-b checkpoint and resume:
+#   mkdir -p "$RUNS_DIR/m2-band-002/checkpoints"
+#   cp "$RUNS_DIR/m2-band-001/checkpoints/step_028601.ckpt" \
+#      "$RUNS_DIR/m2-band-002/checkpoints/"
+#   make train ARGS="--config configs/m2.toml --run-id m2-band-002 \
+#       --max-minutes 140 --resume"
 model = "m2"
-# Bounded fine-tune budget: the cycle-21 stage (c) fine-tune reached step 29400
-# (~3 epochs); this run resumes from there and extends by ~2600 steps (~10 more
-# epochs over stage_c) to clear the underfitting the first authoritative score
-# showed. The runner stops at this step count (a clean, resumable finish); the
+# Bounded fine-tune budget: resume from step 28601 and extend by ~3 epochs over
+# the thickened stage_c_aeb train split (~315 steps/epoch -> ~950 steps) to
+# 29550. The runner stops at this step count (a clean, resumable finish); the
 # --max-minutes passed to `make train` is a safety cap above it. The held-out
-# stage_c validation (logged every val_every_steps) picks the stopping point:
-# prefer the best-validation checkpoint over the final one if validation turns up.
-steps = 32000
+# thickened-stage_c validation (logged every val_every_steps) picks the stopping
+# point: prefer the best-validation checkpoint over the final one, and extend
+# (raise `steps`, same --resume) only while validation is still improving.
+steps = 29550
 seed = 0
-# Per-epoch checkpoints so a short run keeps intermediate checkpoints (the
+# Per-half-epoch checkpoints so a short run keeps intermediate checkpoints (the
 # 10-minute cadence would otherwise write only the final one), letting the
-# best-validation checkpoint be picked. ~260 steps ~= one stage_c epoch.
-checkpoint_every_steps = 260
+# best-validation checkpoint be picked. ~150 steps ~= half a thickened-stage_c
+# epoch; aligned with val_every_steps so every checkpoint has a logged val loss.
+checkpoint_every_steps = 150
 
 # Trainer extras (see accompanist.training.trainer.M2Trainer / M1Trainer).
-# Stage (c) real-source fine-tune split; repoint `dataset`/`val_dataset` at
+# Stage (c) real-source fine-tune split, THICKENED with the Aebersold tier-1 set
+# (stage_c_aeb); repoint `dataset`/`val_dataset` at
 # $RUNS_DIR/m2_band_full/<stage>/{train,validation} across cycles and continue
 # the run with --resume.
-dataset = "$RUNS_DIR/m2_band_full/stage_c/train"
-# Held-out stage_c validation split; the runner logs its loss every
-# val_every_steps so the fine-tune's stopping point is judged on real pairs, not
-# the train loss. ~130 steps ~= half a stage_c epoch.
-val_dataset = "$RUNS_DIR/m2_band_full/stage_c/validation"
-val_every_steps = 130
+dataset = "$RUNS_DIR/m2_band_full/stage_c_aeb/train"
+# Held-out thickened-stage_c validation split; the runner logs its loss every
+# val_every_steps so the fine-tune's stopping point is judged on real pairs
+# (now including real jazz-harmony Aebersold pairs), not the train loss.
+# ~150 steps ~= half a thickened-stage_c epoch.
+val_dataset = "$RUNS_DIR/m2_band_full/stage_c_aeb/validation"
+val_every_steps = 150
 device = "mps"
 position = "rotary"
 d_model = 256

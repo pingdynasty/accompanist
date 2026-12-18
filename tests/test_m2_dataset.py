@@ -18,7 +18,13 @@ import pytest
 
 from accompanist.charts import make_render_set
 from accompanist.dataset import read_dataset
-from accompanist.duet import band_tokenizer_config, write_band_dataset
+from accompanist.duet import (
+    band_tokenizer_config,
+    make_band_pair,
+    make_band_score,
+    split_band_pairs,
+    write_band_dataset,
+)
 from accompanist.splits import SPLITS
 from accompanist.tokenizer import Note, Token, Tokenizer, TokenType, Vocabulary
 
@@ -308,3 +314,131 @@ def test_full_staged_write_has_all_stages(tmp_path, config, tokenizer):
     for split in SPLITS:
         ds = read_dataset(tmp_path / "m2" / split)
         assert len(Vocabulary(ds.config)) == len(tokenizer.vocab)
+
+
+# -- Aebersold tier-1 fold into stage (c) -----------------------------------
+def _aeb_pair(config, tokenizer, name, *, part="bass", n=12):
+    """One synthetic aebersold-tagged band pair for a named tune."""
+    notes = [Note(40 + (i % 12), 85, float(i), float(i) + 1.0) for i in range(n)]
+    score = make_band_score({part: notes}, config)
+    return make_band_pair(
+        score,
+        tokenizer,
+        source="aebersold",
+        tune_id=name,
+        synthetic=False,
+        stage="c",
+        split_group=f"tune:{name.casefold()}",
+    )
+
+
+def _write_aebersold_fixture(path, config, tokenizer, names, *, holdout=frozenset()):
+    """Write a tiny pre-built aebersold tier-1 dataset (real pipeline output shape)."""
+    pairs = [_aeb_pair(config, tokenizer, name) for name in names]
+    return write_band_dataset(path, pairs, config, seed=0, holdout=holdout)
+
+
+def test_aebersold_tier1_pairs_roundtrip_preserves_split(tmp_path, config, tokenizer):
+    names = [f"Tune {i}" for i in range(12)]
+    summary = _write_aebersold_fixture(
+        tmp_path / "aeb", config, tokenizer, names, holdout=frozenset({"tune:tune 0"})
+    )
+
+    pairs, stats = builder.aebersold_tier1_pairs(tmp_path / "aeb", config, tokenizer)
+
+    # Every written pair comes back, tagged aebersold / stage c / not synthetic.
+    assert stats["pairs"] == len(names) == len(pairs)
+    assert all(p.source == "aebersold" and p.stage == "c" and not p.synthetic for p in pairs)
+    # Per-split counts and tokens match the pre-built summary.
+    for split in SPLITS:
+        assert stats["by_prebuilt_split"][split]["pairs"] == summary["splits"][split]["pairs"]
+        assert stats["by_prebuilt_split"][split]["tokens"] == summary["splits"][split]["tokens"]
+    # The recorded holdout groups are surfaced for the caller to reapply.
+    assert stats["holdout_groups"] == summary["holdout_groups"] == ["tune:tune 0"]
+
+    # Re-splitting the reconstructed pairs with the recorded holdout reproduces
+    # the pre-built train/validation/test assignment exactly.
+    rebuilt = split_band_pairs(
+        pairs, seed=0, holdout=frozenset(stats["holdout_groups"])
+    )
+    for split in SPLITS:
+        assert len(rebuilt[split]) == summary["splits"][split]["pairs"]
+
+
+def test_aebersold_tier1_pairs_vocab_mismatch_fails_loudly(tmp_path, config, tokenizer):
+    _write_aebersold_fixture(tmp_path / "aeb", config, tokenizer, ["A", "B", "C"])
+    # Corrupt one split's tokenizer meta so part_names/vocab no longer match.
+    meta_path = tmp_path / "aeb" / "train" / "meta.json"
+    meta = json.loads(meta_path.read_text())
+    meta["tokenizer"]["part_names"] = ["performer", "bass", "piano", "drums"]
+    meta_path.write_text(json.dumps(meta))
+    with pytest.raises(ValueError, match="tokenizer meta does not match"):
+        builder.aebersold_tier1_pairs(tmp_path / "aeb", config, tokenizer)
+
+
+def test_aebersold_tier1_pairs_rejects_non_aebersold_record(tmp_path, config, tokenizer):
+    _write_aebersold_fixture(tmp_path / "aeb", config, tokenizer, ["A", "B", "C"])
+    rec_path = tmp_path / "aeb" / "train" / "records.jsonl"
+    lines = rec_path.read_text().splitlines()
+    first = json.loads(lines[0])
+    first["source"] = "filobass"
+    lines[0] = json.dumps(first)
+    rec_path.write_text("\n".join(lines) + "\n")
+    with pytest.raises(ValueError, match="non-aebersold record"):
+        builder.aebersold_tier1_pairs(tmp_path / "aeb", config, tokenizer)
+
+
+def test_build_stage_c_folds_aebersold(tmp_path, config, tokenizer):
+    _write_aebersold_fixture(
+        tmp_path / "aebersold" / "derived" / "dataset",
+        config,
+        tokenizer,
+        [f"Tune {i}" for i in range(6)],
+    )
+    # No filobass/jazzsamba/groove under tmp_path, so only Aebersold contributes.
+    pairs, stats = builder.build_stage_c(tmp_path, config, tokenizer, min_len=4)
+
+    assert stats["filobass"] == "not present"
+    assert isinstance(stats["aebersold"], dict)
+    assert stats["aebersold"]["pairs"] == 6
+    assert len(pairs) == 6
+    assert all(p.source == "aebersold" for p in pairs)
+
+
+def test_build_stage_c_no_aebersold_opt_out(tmp_path, config, tokenizer):
+    _write_aebersold_fixture(
+        tmp_path / "aebersold" / "derived" / "dataset",
+        config,
+        tokenizer,
+        ["A", "B", "C"],
+    )
+    pairs, stats = builder.build_stage_c(
+        tmp_path, config, tokenizer, min_len=4, include_aebersold=False
+    )
+    assert pairs == []
+    assert stats["aebersold"] == "disabled (--no-aebersold)"
+
+
+def test_aebersold_fold_stays_tune_disjoint_across_sources(tmp_path, config, tokenizer):
+    """A verified tune held out of Aebersold keeps its stage-c copy in test too.
+
+    This is the disjointness the main build enforces by unioning the Aebersold
+    recorded holdout groups into the write holdout: a cross-source copy of a
+    held-out tune follows it to the test split rather than leaking into train.
+    """
+    aeb = _aeb_pair(config, tokenizer, "Autumn Leaves")
+    # A FiloBass copy of the same tune (same cross-source split group).
+    fb_notes = [Note(45, 80, float(i), float(i) + 1.0) for i in range(12)]
+    fb = make_band_pair(
+        make_band_score({"bass": fb_notes}, config),
+        tokenizer,
+        source="filobass",
+        tune_id="Autumn Leaves",
+        synthetic=False,
+        stage="c",
+        split_group="tune:autumn leaves",
+    )
+    holdout = frozenset({"tune:autumn leaves"})
+    by_split = split_band_pairs([aeb, fb], seed=0, holdout=holdout)
+    assert {p.source for p in by_split["test"]} == {"aebersold", "filobass"}
+    assert by_split["train"] == [] and by_split["validation"] == []

@@ -16,12 +16,17 @@ tagged synthetic/real:
   coupled to the performer (:func:`couple_band_to_performer`) so it reacts to the
   soloist, and the pair is transposed to several keys.
 * **Stage (c) -- real fine-tune sources.** FiloBass (real bass), JazzSAMBA (real
-  band and horn lines, giving a second melodic voice), and Groove MIDI (real drum
-  feel). Aebersold tier-1 is **not** assembled: it is not available yet (issue46,
-  blocked on issue44), so it is skipped and reported.
+  band and horn lines, giving a second melodic voice), Groove MIDI (real drum
+  feel), and the pre-built Aebersold tier-1 charted rhythm-section set (DEL5
+  lever (a): real jazz-harmony changes), folded in read-only from
+  ``$DATA_DIR/aebersold/derived/dataset`` when present (``--no-aebersold`` opts
+  out, absent it is skipped and reported).
 
 The split is the DEL1 tune-disjoint split (:mod:`accompanist.splits`), honouring
-the issue47 FiloBass-verified holdout when its file is present. Only this script
+the issue47 FiloBass-verified holdout. The Aebersold tier-1 set carries its own
+recorded holdout groups, which are unioned into the split so its
+train/validation/test assignment is reproduced and the folded set stays
+tune-disjoint across sources. Only this script
 launches the MMA subprocess (through :func:`accompanist.mma_render.render_chart`);
 the pairing, coupling and dataset writing it calls are offline. The output goes
 under ``$RUNS_DIR`` or ``$DATA_DIR`` and is never committed.
@@ -53,7 +58,9 @@ from accompanist.charts import (  # noqa: E402
     chart_to_mma,
     make_render_set,
 )
+from accompanist.dataset import tokenizer_config_to_dict  # noqa: E402
 from accompanist.duet import (  # noqa: E402
+    RECORDS_NAME,
     SOURCE_FILOBASS,
     SOURCE_GROOVE,
     SOURCE_JAZZSAMBA,
@@ -79,6 +86,12 @@ from accompanist.weimar_chords import map_chord  # noqa: E402
 
 # A render callable: MMA input text -> the band's per-part note streams.
 RenderBand = Callable[[str], dict[str, list[Note]]]
+
+# The pre-built Aebersold tier-1 real-pair set folded into stage (c). It is
+# assembled by the Aebersold pipeline (scripts/build_aebersold_dataset.py) under
+# $DATA_DIR and read here read-only; this script never writes it.
+SOURCE_AEBERSOLD = "aebersold"
+AEBERSOLD_DATASET_SUBPATH = Path("aebersold") / "derived" / "dataset"
 
 _REGIONS = ("busy", "sparse", "medium")
 
@@ -465,6 +478,143 @@ def jazzsamba_band_pairs(
     return pairs
 
 
+def _expected_band_meta(config: TokenizerConfig) -> dict:
+    """The band tokenizer meta a stage dataset must carry, as JSON-comparable data."""
+    meta = tokenizer_config_to_dict(config)
+    meta["part_names"] = list(config.part_names)
+    return json.loads(json.dumps(meta))
+
+
+def _read_jsonl(path: Path) -> list:
+    return [
+        json.loads(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+def aebersold_tier1_pairs(
+    dataset_dir: Path,
+    config: TokenizerConfig,
+    tokenizer: Tokenizer,
+    *,
+    min_len: int = 16,
+    splits: Sequence[str] = ("train", "validation", "test"),
+) -> tuple[list[BandPair], dict]:
+    """Reconstruct the pre-built Aebersold tier-1 band pairs for the stage (c) fold.
+
+    The tier-1 set is assembled by the Aebersold pipeline under ``$DATA_DIR`` in
+    the ``accompanist-idseq-v1`` band format (one directory per split, each with
+    ``meta.json``, ``sequences.jsonl`` and the ``records.jsonl`` sidecar). It is
+    read **read-only**: one :class:`BandPair` is reconstructed per sequence,
+    keeping its ``source``/``tune_id``/``stage``/``split_group`` so the combined
+    tune-disjoint split reproduces the issue47 split the tier-1 build recorded
+    (train->train, validation->validation, test->test).
+
+    The band vocabulary and ``part_names`` must match the stage (c) band config
+    exactly or the folded ids would be out of range: every split's tokenizer meta
+    is checked against :func:`_expected_band_meta`, and the vocabulary size
+    against the stage config, and a mismatch raises :class:`ValueError` loudly.
+    Returns ``(pairs, stats)`` where ``stats`` carries the per-split pair and
+    token counts and the ``holdout_groups`` the tier-1 build recorded (the issue47
+    FiloBass-verified groups), so the caller can force the same groups to the test
+    split and keep the fold tune-disjoint across sources.
+    """
+    expected_meta = _expected_band_meta(config)
+    expected_vocab = len(tokenizer.vocab)
+    pairs: list[BandPair] = []
+    per_split: dict[str, dict[str, int]] = {}
+    for split in splits:
+        split_dir = dataset_dir / split
+        meta_path = split_dir / "meta.json"
+        seq_path = split_dir / "sequences.jsonl"
+        rec_path = split_dir / RECORDS_NAME
+        if not meta_path.is_file() or not seq_path.is_file():
+            raise ValueError(
+                f"aebersold tier-1 dataset at {dataset_dir} is missing split {split!r}"
+            )
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        tok_meta = meta.get("tokenizer")
+        if tok_meta != expected_meta:
+            raise ValueError(
+                f"aebersold tier-1 split {split!r} tokenizer meta does not match the "
+                f"stage (c) band config (part_names/vocab must be identical to fold); "
+                f"got {tok_meta!r}"
+            )
+        rebuilt_vocab = len(Tokenizer(tokenizer_meta_to_config(tok_meta)).vocab)
+        if rebuilt_vocab != expected_vocab:
+            raise ValueError(
+                f"aebersold tier-1 split {split!r} vocab {rebuilt_vocab} != "
+                f"stage (c) band vocab {expected_vocab}"
+            )
+        seqs = _read_jsonl(seq_path)
+        recs = _read_jsonl(rec_path) if rec_path.is_file() else [{}] * len(seqs)
+        if len(seqs) != len(recs):
+            raise ValueError(
+                f"aebersold tier-1 split {split!r}: {len(seqs)} sequences but "
+                f"{len(recs)} records"
+            )
+        kept = 0
+        tokens = 0
+        for ids, rec in zip(seqs, recs, strict=True):
+            if len(ids) < min_len:
+                continue
+            source = rec.get("source", SOURCE_AEBERSOLD)
+            if source != SOURCE_AEBERSOLD:
+                raise ValueError(
+                    f"aebersold tier-1 split {split!r} has a non-aebersold record "
+                    f"(source {source!r}); not a tier-1 set"
+                )
+            pairs.append(
+                BandPair(
+                    ids=[int(i) for i in ids],
+                    source=source,
+                    tune_id=rec.get("tune_id", ""),
+                    synthetic=bool(rec.get("synthetic", False)),
+                    stage=rec.get("stage", "c"),
+                    key=rec.get("key", ""),
+                    split_group=rec.get("split_group", ""),
+                )
+            )
+            kept += 1
+            tokens += len(ids)
+        per_split[split] = {"pairs": kept, "tokens": tokens}
+
+    summary_path = dataset_dir / "summary.json"
+    holdout_groups: list[str] = []
+    if summary_path.is_file():
+        holdout_groups = list(
+            json.loads(summary_path.read_text(encoding="utf-8")).get(
+                "holdout_groups", []
+            )
+        )
+    stats = {
+        "dataset": str(dataset_dir),
+        "pairs": len(pairs),
+        "tokens": sum(len(p.ids) for p in pairs),
+        "by_prebuilt_split": per_split,
+        "holdout_groups": holdout_groups,
+    }
+    return pairs, stats
+
+
+def tokenizer_meta_to_config(meta: dict) -> TokenizerConfig:
+    """Rebuild a band :class:`TokenizerConfig` from a dataset ``meta['tokenizer']``."""
+    return TokenizerConfig(
+        steps_per_beat=meta["steps_per_beat"],
+        beats_per_bar=meta["beats_per_bar"],
+        num_voices=meta["num_voices"],
+        min_pitch=meta["min_pitch"],
+        max_pitch=meta["max_pitch"],
+        velocity_bins=meta["velocity_bins"],
+        microtiming_bins=meta["microtiming_bins"],
+        chord_labels=tuple(meta["chord_labels"]),
+        max_choruses=meta["max_choruses"],
+        ticks_per_beat=meta["ticks_per_beat"],
+        part_names=tuple(meta["part_names"]),
+    )
+
+
 def build_stage_c(
     data_dir: Path,
     config: TokenizerConfig,
@@ -474,6 +624,8 @@ def build_stage_c(
     limit_filobass: int | None = None,
     limit_jazzsamba: int | None = None,
     limit_groove: int | None = None,
+    include_aebersold: bool = True,
+    aebersold_dataset: Path | None = None,
 ) -> tuple[list[BandPair], dict]:
     """Build the real-source pairs from whichever DEL1 datasets are present."""
     from accompanist.filobass import find_filobass_root, load_filobass
@@ -520,7 +672,21 @@ def build_stage_c(
         pairs.extend(gr)
         stats["groove"] = {"performances": len(perfs), "pairs": len(gr)}
 
-    stats["aebersold"] = "skipped: not available yet (issue46, blocked on issue44)"
+    # Aebersold tier-1: the pre-built real charted rhythm-section set (DEL5 lever
+    # (a)). Folded in read-only when present so the stage (c) real fine-tune has
+    # real jazz-harmony changes to match; absent (e.g. in a gate with no
+    # $DATA_DIR) it is skipped like any other source.
+    if include_aebersold:
+        aeb_dir = aebersold_dataset or (data_dir / AEBERSOLD_DATASET_SUBPATH)
+        if aeb_dir.is_dir():
+            aeb_pairs, stats["aebersold"] = aebersold_tier1_pairs(
+                aeb_dir, config, tokenizer, min_len=min_len
+            )
+            pairs.extend(aeb_pairs)
+        else:
+            stats["aebersold"] = "not present"
+    else:
+        stats["aebersold"] = "disabled (--no-aebersold)"
     return pairs, stats
 
 
@@ -590,6 +756,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--limit-filobass", type=int, default=None)
     parser.add_argument("--limit-jazzsamba", type=int, default=None)
     parser.add_argument("--limit-groove", type=int, default=None)
+    parser.add_argument(
+        "--no-aebersold",
+        action="store_true",
+        help="do not fold the pre-built Aebersold tier-1 real set into stage (c)",
+    )
+    parser.add_argument(
+        "--aebersold-dataset",
+        default=None,
+        help="pre-built Aebersold tier-1 idseq dataset dir (default: "
+        "$DATA_DIR/aebersold/derived/dataset if present)",
+    )
     parser.add_argument(
         "--holdout",
         default=None,
@@ -664,6 +841,10 @@ def main(argv: list[str] | None = None) -> int:
             limit_filobass=args.limit_filobass,
             limit_jazzsamba=args.limit_jazzsamba,
             limit_groove=args.limit_groove,
+            include_aebersold=not args.no_aebersold,
+            aebersold_dataset=(
+                Path(args.aebersold_dataset) if args.aebersold_dataset else None
+            ),
         )
         pairs.extend(c_pairs)
         print(f"  stage (c) pairs: {len(c_pairs)} ({stage_stats['c']})")
@@ -677,11 +858,19 @@ def main(argv: list[str] | None = None) -> int:
         if default_holdout.is_file():
             holdout_path = default_holdout
     holdout = resolve_dataset_holdout(pairs, Path(holdout_path) if holdout_path else None)
+    # Fold Aebersold tier-1 consistent with the issue47 tune-disjoint split the
+    # tier-1 build recorded: union its recorded holdout groups so those
+    # FiloBass-verified tunes (and any cross-source copy in the other stage (c)
+    # sources) stay in the test split, reproducing the tier-1 train/val/test
+    # assignment and keeping the folded set tune-disjoint across sources.
+    aeb_stats = stage_stats.get("c", {}).get("aebersold")
+    if isinstance(aeb_stats, dict) and aeb_stats.get("holdout_groups"):
+        present = {p.split_group for p in pairs if p.split_group}
+        holdout = holdout | (frozenset(aeb_stats["holdout_groups"]) & present)
 
     out = Path(args.out) if args.out else Path(_default_out())
     summary = write_band_dataset(out, pairs, config, seed=args.seed, holdout=holdout)
     summary["stages"] = stage_stats
-    summary["aebersold"] = "skipped: not available yet (issue46, blocked on issue44)"
     (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
 
     print(f"build_m2_dataset: wrote {out}")
