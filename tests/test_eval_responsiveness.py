@@ -18,6 +18,7 @@ from accompanist.eval import (
     responsiveness,
 )
 from accompanist.eval.responsiveness import (
+    GRADUAL_RAMP_STIMULI,
     RESPONSIVENESS_STIMULI,
     _accompaniment_span,
     _change_point,
@@ -136,3 +137,73 @@ def test_only_change_stimuli_are_scored():
     assert scored == set(RESPONSIVENESS_STIMULI)
     assert "held_note" not in scored
     assert "silence" not in scored
+
+
+# -- Per-stimulus bar (M1 path, GOALS.md DEL4 / issue43) ----------------------
+
+
+def test_max_reaction_lag_beats_per_stimulus_bounds():
+    bar = float(CONFIG.beats_per_bar)
+    # Default (M2 path and any non-opted-in caller): one bar for every stimulus.
+    assert max_reaction_lag_beats(CONFIG) == bar
+    assert max_reaction_lag_beats(CONFIG, "sparse_to_dense") == bar
+    assert max_reaction_lag_beats(CONFIG, "laying_out") == bar
+    # M1 path opts in: two bars on the gradual ramp, one bar on step changes.
+    assert max_reaction_lag_beats(CONFIG, "sparse_to_dense", per_stimulus=True) == 2 * bar
+    assert max_reaction_lag_beats(CONFIG, "laying_out", per_stimulus=True) == bar
+    assert max_reaction_lag_beats(CONFIG, "open_phrase", per_stimulus=True) == bar
+    assert "sparse_to_dense" in GRADUAL_RAMP_STIMULI
+
+
+def test_default_bar_is_one_bar_for_every_stimulus():
+    # Without opting in, a gradual-ramp lag beyond one bar still fails, so the M2
+    # path and any other caller keep the one-bar-everywhere behaviour.
+    bar = float(CONFIG.beats_per_bar)
+    res = responsiveness(ListeningAccompanist(lag_beats=5.0), CONFIG, KEY)
+    assert res.details["per_stimulus"] is False
+    ramp = res.details["stimuli"]["sparse_to_dense"]
+    assert ramp["threshold_beats"] == bar
+    assert bar < ramp["lag_beats"]
+    assert ramp["passed"] is False
+
+
+def test_gradual_ramp_passes_between_one_and_two_bars_under_per_stimulus_bar():
+    bar = float(CONFIG.beats_per_bar)
+    res = responsiveness(ListeningAccompanist(lag_beats=5.0), CONFIG, KEY, per_stimulus=True)
+    ramp = res.details["stimuli"]["sparse_to_dense"]
+    assert ramp["threshold_beats"] == 2 * bar
+    # Reacts after one bar but within two: the per-stimulus bar lets it pass.
+    assert bar < ramp["lag_beats"] <= 2 * bar
+    assert ramp["passed"] is True
+
+
+def test_gradual_ramp_fails_beyond_two_bars_under_per_stimulus_bar():
+    bar = float(CONFIG.beats_per_bar)
+    res = responsiveness(ListeningAccompanist(lag_beats=9.0), CONFIG, KEY, per_stimulus=True)
+    ramp = res.details["stimuli"]["sparse_to_dense"]
+    assert ramp["lag_beats"] > 2 * bar
+    assert ramp["passed"] is False
+    assert res.details["passed"] is False
+
+
+def test_step_change_stimuli_still_fail_beyond_one_bar_under_per_stimulus_bar():
+    bar = float(CONFIG.beats_per_bar)
+    res = responsiveness(ListeningAccompanist(lag_beats=5.0), CONFIG, KEY, per_stimulus=True)
+    for name in ("laying_out", "open_phrase"):
+        info = res.details["stimuli"][name]
+        assert info["threshold_beats"] == bar
+        assert info["lag_beats"] > bar
+        assert info["passed"] is False
+    # The gradual ramp passes but the step changes do not, so the run fails.
+    assert res.details["passed"] is False
+
+
+def test_per_stimulus_three_of_three_pass_when_ramp_within_two_bars():
+    # One bar on the step changes, within two bars on the ramp: all three pass.
+    bar = float(CONFIG.beats_per_bar)
+    res = responsiveness(ListeningAccompanist(lag_beats=3.0), CONFIG, KEY, per_stimulus=True)
+    for name, info in res.details["stimuli"].items():
+        assert info["passed"], f"{name} should pass under the per-stimulus bar"
+    assert res.details["passed"] is True
+    ramp = res.details["stimuli"]["sparse_to_dense"]
+    assert bar < ramp["lag_beats"] <= 2 * bar

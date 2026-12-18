@@ -38,12 +38,22 @@ Stimuli with no change (``silence``, ``held_note``, ``scale``, ``arpeggio``,
 
 Pass criterion
 --------------
-The accompanist must respond to every applicable change within one bar
-(:func:`max_reaction_lag_beats`, ``beats_per_bar`` beats). The bar is the shortest
-structural unit over which a density or phrasing change is established, and the
-engine commits notes one to two beats ahead of the clock (``docs/research.md``),
-so a partner that has not altered its part within a bar of the change is not
+The accompanist must respond to every applicable change within its per-stimulus
+lag bound (:func:`max_reaction_lag_beats`). The bar is the shortest structural
+unit over which a density or phrasing change is established, and the engine
+commits notes one to two beats ahead of the clock (``docs/research.md``), so a
+partner that has not altered its part within a bar of a step change is not
 tracking it. A stimulus that never diverges fails.
+
+The default bound is one bar for every stimulus, and the M2 band path keeps it.
+The M1 duet path opts into a per-stimulus bound (``per_stimulus=True``): one bar
+on the step-change stimuli (``laying_out``, ``open_phrase``) and two bars on the
+gradual density ramp (``sparse_to_dense``). A walking bass has no single event to
+react to in a gradual ramp, so it can only commit its "busier"/"sparser" reaction
+once the performer's recent density has built up over the engine's short memory
+window; easing that change in over up to two bars is musically reasonable. The
+one-bar bound on the gradual ramp is carried forward as an M2 target (GOALS.md
+DEL4, issue43).
 """
 
 from __future__ import annotations
@@ -60,6 +70,7 @@ from .theory import Key
 
 __all__ = [
     "RESPONSIVENESS_STIMULI",
+    "GRADUAL_RAMP_STIMULI",
     "max_reaction_lag_beats",
     "change_point",
     "control_performer",
@@ -76,10 +87,29 @@ RESPONSIVENESS_STIMULI: dict[str, str] = {
     "open_phrase": "after_phrase",
 }
 
+# Stimuli whose change is a gradual ramp rather than a step. On the M1 path these
+# get a two-bar lag bound (GOALS.md DEL4, issue43); every other stimulus, and the
+# whole M2 path, keeps the one-bar bound.
+GRADUAL_RAMP_STIMULI: frozenset[str] = frozenset({"sparse_to_dense"})
 
-def max_reaction_lag_beats(config: TokenizerConfig) -> float:
-    """The pass threshold: the accompanist must respond within one bar."""
-    return float(config.beats_per_bar)
+
+def max_reaction_lag_beats(
+    config: TokenizerConfig,
+    stimulus: str | None = None,
+    *,
+    per_stimulus: bool = False,
+) -> float:
+    """The pass threshold in beats for a stimulus's reaction lag.
+
+    Defaults to one bar for every stimulus, which the M2 band path and any caller
+    that does not opt in keep. With ``per_stimulus=True`` (the M1 duet path) a
+    gradual density ramp (:data:`GRADUAL_RAMP_STIMULI`) gets two bars while the
+    step-change stimuli keep one bar, per GOALS.md DEL4 (issue43).
+    """
+    bar = float(config.beats_per_bar)
+    if per_stimulus and stimulus in GRADUAL_RAMP_STIMULI:
+        return 2.0 * bar
+    return bar
 
 
 def change_point(name: str, notes: Sequence[Note], config: TokenizerConfig) -> float:
@@ -172,18 +202,28 @@ def reaction_lag(
 
 
 def responsiveness(
-    model: Accompanist, config: TokenizerConfig, key: Key
+    model: Accompanist,
+    config: TokenizerConfig,
+    key: Key,
+    *,
+    per_stimulus: bool = False,
 ) -> MetricResult:
-    """Score an accompanist's responsiveness over the applicable stimuli."""
+    """Score an accompanist's responsiveness over the applicable stimuli.
+
+    ``per_stimulus=False`` (the default, and the M2 band path) applies a one-bar
+    lag bound to every stimulus. ``per_stimulus=True`` (the M1 duet path) applies
+    the per-stimulus bound: two bars on the gradual density ramp, one bar on the
+    step-change stimuli (GOALS.md DEL4, issue43).
+    """
     performances = {p.name: p for p in scripted_performances(key)}
-    threshold = max_reaction_lag_beats(config)
-    per_stimulus: dict[str, dict] = {}
+    per_stimulus_result: dict[str, dict] = {}
     lags: list[float] = []
 
     for name in RESPONSIVENESS_STIMULI:
         perf = performances.get(name)
         if perf is None:
             continue
+        threshold = max_reaction_lag_beats(config, name, per_stimulus=per_stimulus)
         change_beat = _change_point(name, perf.notes, config)
         control = control_performer(perf.notes, change_beat, config)
         actual_acc = model.accompany(list(perf.notes), config)
@@ -191,24 +231,28 @@ def responsiveness(
         lag = reaction_lag(actual_acc, control_acc, change_beat)
         responded = lag is not None
         passed = responded and lag <= threshold + 1e-9
-        per_stimulus[name] = {
+        per_stimulus_result[name] = {
             "change_beat": change_beat,
             "lag_beats": lag,
             "responded": responded,
             "passed": passed,
+            "threshold_beats": threshold,
         }
         if lag is not None:
             lags.append(lag)
 
-    total = len(per_stimulus)
+    total = len(per_stimulus_result)
     value = sum(lags) / len(lags) if lags else None
-    passed_all = total > 0 and all(s["passed"] for s in per_stimulus.values())
+    passed_all = total > 0 and all(s["passed"] for s in per_stimulus_result.values())
+    thresholds = {s["threshold_beats"] for s in per_stimulus_result.values()}
+    common_threshold = next(iter(thresholds)) if len(thresholds) == 1 else None
     details = {
-        "stimuli": per_stimulus,
+        "stimuli": per_stimulus_result,
         "responded": len(lags),
         "total": total,
         "max_lag_beats": max(lags) if lags else None,
-        "threshold_beats": threshold,
+        "threshold_beats": common_threshold,
+        "per_stimulus": per_stimulus,
         "passed": passed_all,
     }
     return MetricResult(

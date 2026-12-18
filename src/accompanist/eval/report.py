@@ -158,14 +158,33 @@ def _responsiveness_summary(res: MetricResult) -> str:
     details = res.details or {}
     responded = details.get("responded", 0)
     total = details.get("total", 0)
-    threshold = details.get("threshold_beats")
     verdict = "PASS" if details.get("passed") else "FAIL"
     mean = "n/a" if res.value is None else f"{res.value:.2f}"
-    thr = "n/a" if threshold is None else f"{threshold:.2f}"
     return (
         f"Responsiveness: {verdict} -- responded on {responded}/{total} applicable "
-        f"stimuli, mean reaction lag {mean} beats, pass criterion <= {thr} beats."
+        f"stimuli, mean reaction lag {mean} beats, {_responsiveness_criterion(details)}."
     )
+
+
+def _responsiveness_criterion(details: dict) -> str:
+    """Describe the pass criterion: one bound, or per-stimulus when they differ."""
+    stimuli = details.get("stimuli") or {}
+    thresholds = {
+        name: s.get("threshold_beats")
+        for name, s in stimuli.items()
+        if s.get("threshold_beats") is not None
+    }
+    distinct = set(thresholds.values())
+    if len(distinct) == 1:
+        return f"pass criterion <= {next(iter(distinct)):.2f} beats"
+    if not distinct:
+        thr = details.get("threshold_beats")
+        thr_text = "n/a" if thr is None else f"{thr:.2f}"
+        return f"pass criterion <= {thr_text} beats"
+    per = ", ".join(
+        f"{name} <= {thresholds[name]:.2f}" for name in sorted(thresholds)
+    )
+    return f"pass criterion per stimulus ({per}) beats"
 
 
 def write_outputs(

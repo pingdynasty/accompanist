@@ -61,7 +61,9 @@ def evaluate_checkpoint(
 
     results = model_free_metrics(onsets, ckpt.config, key=ckpt.key, chart=chart)
     if ckpt.key is not None:
-        results["responsiveness"] = responsiveness(ckpt.model, ckpt.config, ckpt.key)
+        results["responsiveness"] = responsiveness(
+            ckpt.model, ckpt.config, ckpt.key, per_stimulus=True
+        )
 
     n_performances = len(scripted_performances(ckpt.key)) if ckpt.key else 0
     run_id = _run_id(ckpt.name)
