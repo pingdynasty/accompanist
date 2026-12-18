@@ -4,24 +4,30 @@
 # with rotary positions so the window is bounded by context and memory, not by a
 # learned absolute-position table (the DEL4 failure mode).
 #
-# Build the staged band dataset first (CPU-only, offline for stages a/b):
-#   python scripts/build_m2_dataset.py --out "$RUNS_DIR/m2_band"
+# Build the staged band dataset first (CPU-only, offline for stages a/b), one
+# directory per stage so the staged schedule resumes against successive stages:
+#   python scripts/build_m2_dataset.py --out "$RUNS_DIR/m2_band_full/stage_a" \
+#       --no-stage-b --no-stage-c --tempos 100 140 180 --stage-a-choruses 4 \
+#       --num-keys 5 --max-bars 128
+#   (likewise --no-stage-a --no-stage-c for stage_b, --no-stage-a --no-stage-b for stage_c)
 #
 # The staged schedule (design Decision 3) is pretrain -> coupled -> real
 # fine-tune. It is driven ACROSS CYCLES by resuming this run against successive
 # stage splits rather than by one config: point `dataset` at the stage's build
 # output (stage (a) MMA-empty-performer pretrain here), run to the cycle cap,
-# then in a later cycle repoint `dataset` at the stage (b) coupled split and the
-# stage (c) real-source split and continue with --resume from the latest
-# checkpoint. Capacity stays at the M1 size to start; raise d_model/n_layers only
-# if the pretrain visibly underfits (design Decision 1).
+# then in a later cycle repoint `dataset` at the stage (b) coupled split
+# ($RUNS_DIR/m2_band_full/stage_b/train) and the stage (c) real-source split
+# ($RUNS_DIR/m2_band_full/stage_c/train) and continue with --resume from the
+# latest checkpoint. Capacity stays at the M1 size to start; raise
+# d_model/n_layers only if the pretrain visibly underfits (design Decision 1).
 model = "m2"
 steps = 2000000
 seed = 0
 
 # Trainer extras (see accompanist.training.trainer.M2Trainer / M1Trainer).
-# Stage (a) output; repoint at $RUNS_DIR/m2_band/<stage> across cycles.
-dataset = "$RUNS_DIR/m2_band/train"
+# Stage (a) pretrain split; repoint at $RUNS_DIR/m2_band_full/<stage>/train across
+# cycles (stage_b, then stage_c) and continue the run with --resume.
+dataset = "$RUNS_DIR/m2_band_full/stage_a/train"
 device = "mps"
 position = "rotary"
 d_model = 256
