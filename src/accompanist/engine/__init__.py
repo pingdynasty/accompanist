@@ -10,6 +10,14 @@ for tests and evaluation; live MIDI ports sit behind ``LIVE_MIDI=1`` in
 from __future__ import annotations
 
 from .clock import Clock, RealTimeClock, SimulatedClock
+from .conductor import (
+    Conductor,
+    Estimate,
+    Frame,
+    KeySignature,
+    StaticConductor,
+    frame_to_dict,
+)
 from .events import (
     MidiMessage,
     OutNote,
@@ -26,6 +34,7 @@ from .responder import (
     SilentResponder,
 )
 from .scheduler import Scheduler, SchedulerResult
+from .timeline import TIMELINE_VERSION, EmittedNote, TimelineLog, open_timeline
 
 __all__ = [
     "Clock",
@@ -44,4 +53,14 @@ __all__ = [
     "Scheduler",
     "SchedulerResult",
     "PERFORMERS",
+    "Conductor",
+    "StaticConductor",
+    "Frame",
+    "Estimate",
+    "KeySignature",
+    "frame_to_dict",
+    "TimelineLog",
+    "EmittedNote",
+    "open_timeline",
+    "TIMELINE_VERSION",
 ]

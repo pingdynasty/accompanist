@@ -33,11 +33,13 @@ import mido
 
 from accompanist.baseline import Key, RuleBasedAccompanist
 from accompanist.engine.clock import RealTimeClock, SimulatedClock
+from accompanist.engine.conductor import KeySignature, StaticConductor
 from accompanist.engine.events import PerformerEvent
 from accompanist.engine.live import LivePorts, live_enabled, require_live
 from accompanist.engine.performers import PERFORMERS
 from accompanist.engine.responder import Responder, ResponderContext
 from accompanist.engine.scheduler import Scheduler, _clamp_pitch
+from accompanist.engine.timeline import EmittedNote, TimelineLog, open_timeline
 from accompanist.tokenizer import Note, TokenizerConfig
 
 __all__ = [
@@ -146,6 +148,27 @@ def make_baseline_responder(settings: DemoSettings) -> RuleBasedAccompanist:
     )
 
 
+def _make_conductor(
+    clock: SimulatedClock | RealTimeClock,
+    config: TokenizerConfig,
+    settings: DemoSettings,
+) -> StaticConductor:
+    """The M1 Conductor for this session: the session's click tempo and key."""
+    key = KeySignature(settings.key.tonic, settings.key.mode)
+    return StaticConductor(clock=clock, config=config, key=key)
+
+
+def _timeline_meta(
+    settings: DemoSettings, config: TokenizerConfig
+) -> dict[str, object]:
+    return {
+        "steps_per_beat": config.steps_per_beat,
+        "beats_per_bar": config.beats_per_bar,
+        "bpm": settings.bpm,
+        "key": {"tonic": settings.key.tonic, "mode": settings.key.mode},
+    }
+
+
 def count_in_clicks(
     settings: DemoSettings, config: TokenizerConfig, *, start_beat: float = 0.0
 ) -> list[Note]:
@@ -192,13 +215,16 @@ def run_offline(
     *,
     responder: Responder | None = None,
     config: TokenizerConfig | None = None,
+    log_path: str | Path | None = None,
 ) -> SessionRecording:
     """Run a whole session headlessly on a simulated clock.
 
     Drives ``responder`` (the baseline when none is given) against a scripted
     performer with a :class:`~accompanist.engine.clock.SimulatedClock`, so the
     performance is scheduled instantly and deterministically with no real ports
-    and no network.
+    and no network. When ``log_path`` is given, the per-tick timeline (heard,
+    done and frame) is written there; with no path, nothing is logged and the run
+    is unchanged.
     """
     config = config or TokenizerConfig()
     responder = responder or make_baseline_responder(settings)
@@ -211,7 +237,21 @@ def run_offline(
         response_latency_ticks=settings.response_latency_ticks,
     )
     num_ticks = settings.num_bars * config.steps_per_bar
-    result = scheduler.run(performer_notes, responder, num_ticks=num_ticks)
+    conductor = _make_conductor(clock, config, settings)
+    timeline: TimelineLog | None = None
+    if log_path is not None:
+        timeline = open_timeline(log_path, meta=_timeline_meta(settings, config))
+    try:
+        result = scheduler.run(
+            performer_notes,
+            responder,
+            num_ticks=num_ticks,
+            conductor=conductor,
+            timeline=timeline,
+        )
+    finally:
+        if timeline is not None:
+            timeline.close()
 
     offset = float(settings.count_in_bars * config.beats_per_bar)
     return SessionRecording(
@@ -242,13 +282,16 @@ def run_live_session(
     responder: Responder | None = None,
     config: TokenizerConfig | None = None,
     ports: LivePorts | None = None,
+    log_path: str | Path | None = None,
 ) -> SessionRecording:
     """Run a live duet through virtual ports, recording both parts.
 
     Requires ``LIVE_MIDI=1``. Opens its own virtual ports when ``ports`` is not
     given, using only the ports :mod:`accompanist.engine.live` creates; it never
     opens or sends to the hardware devices attached to the machine. The count-in
-    is played first, then the duet runs for ``num_bars`` bars in real time.
+    is played first, then the duet runs for ``num_bars`` bars in real time. When
+    ``log_path`` is given, the per-tick timeline is written there alongside the
+    recording.
     """
     require_live()
     config = config or TokenizerConfig()
@@ -257,6 +300,10 @@ def run_live_session(
     beats_per_bar = config.beats_per_bar
 
     clock = RealTimeClock(spb, bpm=settings.bpm)
+    conductor = _make_conductor(clock, config, settings)
+    timeline: TimelineLog | None = None
+    if log_path is not None:
+        timeline = open_timeline(log_path, meta=_timeline_meta(settings, config))
     owns_ports = ports is None
     ports = ports or LivePorts()
     if owns_ports:
@@ -282,17 +329,22 @@ def run_live_session(
             abs_tick = count_in_ticks + i
             clock.wait_until(abs_tick)
             beat = offset_beats + i / spb
+            heard_now: list[PerformerEvent] = []
             for data, _delta in ports.poll():
                 parsed = _parse_note_bytes(data)
                 if parsed is None:
                     continue
                 kind, pitch, velocity = parsed
                 if kind == "note_on":
-                    history.append(PerformerEvent("note_on", i, pitch, velocity))
+                    event = PerformerEvent("note_on", i, pitch, velocity)
+                    history.append(event)
+                    heard_now.append(event)
                     active[pitch] = i
                     performer_open[pitch] = (beat, velocity)
                 else:
-                    history.append(PerformerEvent("note_off", i, pitch))
+                    event = PerformerEvent("note_off", i, pitch)
+                    history.append(event)
+                    heard_now.append(event)
                     active.pop(pitch, None)
                     started = performer_open.pop(pitch, None)
                     if started is not None:
@@ -312,12 +364,24 @@ def run_live_session(
                 history=history,
                 active_pitches=frozenset(active),
             )
+            emitted_now: list[EmittedNote] = []
             for out_note in responder.respond(context) or []:
                 pitch = _clamp_pitch(out_note.pitch, config)
                 velocity = max(1, min(127, out_note.velocity))
                 duration = max(1, out_note.duration_ticks)
                 ports.send([0x90, pitch, velocity])
                 pending.append((abs_tick + duration, pitch, beat, velocity))
+                if timeline is not None:
+                    emitted_now.append(
+                        EmittedNote(pitch, velocity, duration, abs_tick)
+                    )
+            if timeline is not None:
+                timeline.record(
+                    tick=i,
+                    heard=heard_now,
+                    done=emitted_now,
+                    frame=conductor.frame_at(i),
+                )
     finally:
         flush_tick = count_in_ticks + num_ticks
         for off_tick, pitch, start_beat, vel in pending:
@@ -326,6 +390,8 @@ def run_live_session(
             accompaniment.append(Note(pitch, vel, start_beat, end))
         for pitch, (start_beat, vel) in performer_open.items():
             performer_notes.append(Note(pitch, vel, start_beat, flush_tick / spb))
+        if timeline is not None:
+            timeline.close()
         if owns_ports:
             ports.close()
 
@@ -359,16 +425,20 @@ def run_session(
     performer: str | Sequence[Note] | None = None,
     responder: Responder | None = None,
     config: TokenizerConfig | None = None,
+    log_path: str | Path | None = None,
 ) -> SessionRecording:
     """Run one session, live when ``LIVE_MIDI=1`` and no performer is scripted.
 
     A scripted ``performer`` always forces the offline path, so tests and the
-    gate stay headless even if ``LIVE_MIDI`` leaks into the environment.
+    gate stay headless even if ``LIVE_MIDI`` leaks into the environment. When
+    ``log_path`` is given, the per-tick timeline is written there.
     """
     if performer is None and live_enabled():
-        return run_live_session(settings, responder=responder, config=config)
+        return run_live_session(
+            settings, responder=responder, config=config, log_path=log_path
+        )
     return run_offline(
-        settings, performer, responder=responder, config=config
+        settings, performer, responder=responder, config=config, log_path=log_path
     )
 
 

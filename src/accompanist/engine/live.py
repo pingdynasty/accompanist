@@ -15,9 +15,11 @@ import os
 from accompanist.tokenizer import TokenizerConfig
 
 from .clock import RealTimeClock
+from .conductor import Conductor
 from .events import MidiMessage, PerformerEvent
 from .responder import Responder, ResponderContext
 from .scheduler import _clamp_pitch
+from .timeline import EmittedNote, TimelineLog
 
 __all__ = ["live_enabled", "require_live", "LivePorts", "run_live"]
 
@@ -115,11 +117,15 @@ def run_live(
     bpm: float = 120.0,
     num_ticks: int = 0,
     ports: LivePorts | None = None,
+    conductor: Conductor | None = None,
+    timeline: TimelineLog | None = None,
 ) -> None:
     """Run the scheduler loop against live virtual ports until ``num_ticks``.
 
     Requires ``LIVE_MIDI=1``. Opens its own virtual ports when ``ports`` is not
-    given. ``num_ticks`` of 0 runs until interrupted.
+    given. ``num_ticks`` of 0 runs until interrupted. When ``timeline`` is given,
+    each tick's heard events, emitted notes and (with ``conductor``) frame are
+    logged; logging only reads engine state and does not change what is played.
     """
     require_live()
     cfg = config or TokenizerConfig()
@@ -137,15 +143,20 @@ def run_live(
         t = 0
         while num_ticks == 0 or t < num_ticks:
             clock.wait_until(t)
+            heard_now: list[PerformerEvent] = []
             for data, _delta in ports.poll():
                 msg = _message_from_bytes(data, clock.tick_to_beats(t))
                 if msg is None:
                     continue
                 if msg.is_onset:
-                    history.append(PerformerEvent("note_on", t, msg.pitch, msg.velocity))
+                    event = PerformerEvent("note_on", t, msg.pitch, msg.velocity)
+                    history.append(event)
+                    heard_now.append(event)
                     active[msg.pitch] = t
                 else:
-                    history.append(PerformerEvent("note_off", t, msg.pitch))
+                    event = PerformerEvent("note_off", t, msg.pitch)
+                    history.append(event)
+                    heard_now.append(event)
                     active.pop(msg.pitch, None)
             now_offsets = [p for (tick, p) in pending_offsets if tick == t]
             pending_offsets = [(tick, p) for (tick, p) in pending_offsets if tick != t]
@@ -154,12 +165,20 @@ def run_live(
             context = ResponderContext(
                 tick=t, config=cfg, history=history, active_pitches=frozenset(active)
             )
+            emitted_now: list[EmittedNote] = []
             for out_note in responder.respond(context) or []:
                 pitch = _clamp_pitch(out_note.pitch, cfg)
                 velocity = max(1, min(127, out_note.velocity))
                 duration = max(1, out_note.duration_ticks)
                 ports.send([0x90, pitch, velocity])
                 pending_offsets.append((t + duration, pitch))
+                if timeline is not None:
+                    emitted_now.append(EmittedNote(pitch, velocity, duration, t))
+            if timeline is not None:
+                frame = conductor.frame_at(t) if conductor is not None else None
+                timeline.record(
+                    tick=t, heard=heard_now, done=emitted_now, frame=frame
+                )
             t += 1
     finally:
         for _tick, pitch in pending_offsets:
