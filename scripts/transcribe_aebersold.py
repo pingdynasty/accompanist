@@ -119,10 +119,25 @@ def anchor_bar_for(chart_doc, bass, piano, downbeats, beats) -> int:
     return A.anchor_chart_phase(chart_doc, downbeats, beats, bass, piano)
 
 
+def _chart_resolved(charts_dir: Path, track) -> bool:
+    """True when the track's derived chart exists and resolved to a progression."""
+    chart_path = charts_dir / f"{A.track_stem(track)}.json"
+    if not chart_path.is_file():
+        return False
+    try:
+        return json.loads(chart_path.read_text()).get("status") == "resolved"
+    except (OSError, ValueError):
+        return False
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", default=os.environ.get("DATA_DIR"))
     parser.add_argument("--out", default=None, help="derived dir, default <data>/aebersold/derived")
+    parser.add_argument(
+        "--tier", type=int, default=0, choices=[0, 1],
+        help="which manifest tier to transcribe (default 0)",
+    )
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--only", default=None, help="substring filter on the track file path")
     parser.add_argument(
@@ -133,11 +148,20 @@ def main(argv: list[str] | None = None) -> int:
         "--resume", action="store_true", help="skip tracks whose metrics already exist"
     )
     parser.add_argument(
+        "--skip-unresolved", action="store_true",
+        help="skip tracks whose derived chart is missing or unresolved (only tracks "
+             "with a resolved chart can enter the dataset)",
+    )
+    parser.add_argument(
         "--rescore",
         action="store_true",
         help="re-align/re-measure from saved transcriptions (no audio, no models, CPU-only)",
     )
     parser.add_argument("--onset-tol", type=float, default=0.05)
+    parser.add_argument(
+        "--max-minutes", type=float, default=None,
+        help="stop starting new tracks after this wall-clock budget (resumable)",
+    )
     args = parser.parse_args(argv)
     if not args.data_dir:
         raise SystemExit("set DATA_DIR or pass --data-dir")
@@ -176,15 +200,19 @@ def main(argv: list[str] | None = None) -> int:
     sync_index = filobass_syncpoints_index(data_dir)
     verified = load_verified_offsets()
 
-    tracks = A.load_tier0_tracks(data_dir)
+    tracks = A.load_tracks(data_dir, args.tier)
     if args.only:
         tracks = [t for t in tracks if args.only in t.file]
     if args.only_verified:
         tracks = [t for t in tracks if t.filobass_id is not None]
+    if args.skip_unresolved:
+        tracks = [t for t in tracks if _chart_resolved(charts_dir, t)]
     if args.limit:
         tracks = tracks[: args.limit]
 
     summary: list[dict] = []
+    run_start = time.time()
+    budget_s = args.max_minutes * 60 if args.max_minutes else None
     for idx, track in enumerate(tracks, 1):
         stem = A.track_stem(track)
         metrics_path = metrics_dir / f"{stem}.json"
@@ -192,6 +220,10 @@ def main(argv: list[str] | None = None) -> int:
             summary.append(json.loads(metrics_path.read_text()))
             print(f"[{idx}/{len(tracks)}] skip (done) {track.file}")
             continue
+        if budget_s is not None and time.time() - run_start > budget_s:
+            print(f"[{idx}/{len(tracks)}] time budget reached, stopping "
+                  f"(resume to continue)", flush=True)
+            break
 
         path = A.audio_path(data_dir, track)
         t0 = time.time()
@@ -360,7 +392,7 @@ def rescore(data_dir: Path, derived: Path, args) -> int:
     tokens_dir = derived / "tokens"
     metrics_dir = derived / "metrics"
 
-    tracks = A.load_tier0_tracks(data_dir)
+    tracks = A.load_tracks(data_dir, args.tier)
     if args.only:
         tracks = [t for t in tracks if args.only in t.file]
     if args.only_verified:
