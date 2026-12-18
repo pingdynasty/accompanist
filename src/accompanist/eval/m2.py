@@ -30,6 +30,7 @@ every number so that distinction is explicit.
 
 from __future__ import annotations
 
+import json
 import math
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -37,11 +38,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from accompanist.charts import STANDARD_CHARTS, chart_bar_names
+from accompanist.dataset import read_dataset
 from accompanist.tokenizer import MultiPartScore, Tokenizer, TokenizerConfig
 
 from .band import BandAccompanist, load_band_checkpoint
 from .metrics import Chart, model_free_metrics
-from .reference import load_reference
+from .reference import load_reference, summarize
 from .report import RunRecord, append_history, load_history
 from .responsiveness import (
     RESPONSIVENESS_STIMULI,
@@ -58,12 +60,16 @@ __all__ = [
     "ExpectedChart",
     "HARMONIC_PARTS",
     "PART_REFERENCE_KINDS",
+    "PART_SOURCE_KIND",
     "DEL5_RHYTHM_SOURCES",
+    "REAL_PAIR_SOURCES",
     "standard_chart_expectations",
     "form_chord_position_error",
     "FormResult",
     "per_part_statistics",
     "PartStat",
+    "RealPairStats",
+    "real_pair_statistics",
     "band_responsiveness",
     "M2EvaluationResult",
     "evaluate_m2_checkpoint",
@@ -89,6 +95,23 @@ PART_REFERENCE_KINDS: dict[str, tuple[str, ...]] = {
 # of these the reference file carries and which are missing, per the
 # missing-source rule.
 DEL5_RHYTHM_SOURCES: tuple[str, ...] = ("FiloSax", "FiloBass", "JazzSAMBA")
+
+# The kind each part's real recordings represent, so a real-pair part's statistics
+# slot into the same by-kind comparison :data:`PART_REFERENCE_KINDS` uses: a real
+# bass part supplies a "bass" range, a real piano part a "harmony" range, and so
+# on. Keep this consistent with :data:`PART_REFERENCE_KINDS`.
+PART_SOURCE_KIND: dict[str, str] = {
+    "performer": "melodic",
+    "bass": "bass",
+    "piano": "harmony",
+    "drums": "drums",
+    "melodic": "melodic",
+}
+
+# The real rhythm-section sources that make up the stage_c real-source split; the
+# real-pair test subsets are drawn from these. The report notes which are present
+# and which are missing (the DEL5 missing-source rule).
+REAL_PAIR_SOURCES: tuple[str, ...] = ("FiloBass", "JazzSAMBA", "Groove")
 
 # A chart's representative key mode, for the in-key metric. Chord-tone rate uses
 # the per-bar chart chord and needs no mode.
@@ -429,6 +452,148 @@ def per_part_statistics(
     return stats
 
 
+@dataclass
+class RealPairStats:
+    """Per-part harmonic/groove ranges measured on the real-pair test subsets.
+
+    The real rhythm-section ranges DEL5 compares the band against, computed from
+    the real-source stage_c test split (FiloBass, JazzSAMBA, Groove). ``by_source``
+    gives the per-source, per-part metric summaries (mean and a 10-90 percentile
+    range) the real players produce; ``reference`` is the same ranges in the
+    reference file's shape, keyed ``<source>:<part>`` and tagged with each part's
+    kind, so :func:`per_part_statistics` can compare a band's output against them
+    by kind exactly as it does the committed reference. These are real numbers and
+    are reported separately: they are never mixed with the stub band's output or
+    with synthetic-chart numbers.
+    """
+
+    dataset_path: str
+    sources: list[str]
+    missing: list[str]
+    sequence_counts: dict[str, int]
+    real_sequences: int
+    skipped_synthetic: int
+    by_source: dict
+    reference: dict
+
+
+def _real_chart_fn(chords: dict[int, str], config: TokenizerConfig) -> Chart:
+    """A chart over a real sequence's own embedded CHORD tokens (by beat)."""
+    spb = config.steps_per_beat
+
+    def fn(onset) -> frozenset[int] | None:
+        label = chords.get(onset.step // spb)
+        if not label:
+            return None
+        try:
+            return chord_pitch_classes(label)
+        except ValueError:
+            return None
+
+    return fn
+
+
+def _read_real_pair_records(path: Path) -> list[dict]:
+    """Read the per-sequence records (source/synthetic tags) beside a dataset.
+
+    The multi-part dataset builder writes ``records.jsonl`` alongside the
+    ``sequences.jsonl`` it tags, one record per sequence in the same order. When
+    the file is absent every sequence is treated as an untagged real pair.
+    """
+    records_path = path / "records.jsonl"
+    if not records_path.exists():
+        return []
+    out: list[dict] = []
+    for line in records_path.read_text().splitlines():
+        line = line.strip()
+        if line:
+            out.append(json.loads(line))
+    return out
+
+
+def real_pair_statistics(dataset_path: str | Path) -> RealPairStats:
+    """Measure the real rhythm-section ranges over a real-pair test subset.
+
+    Reads the real-source stage_c test split (an ``accompanist-idseq-v1``
+    multi-part dataset with a ``records.jsonl`` tagging each sequence's source and
+    synthetic flag), keeps only the real pairs, decodes each to its parts, and
+    summarises each part's chord-tone agreement and groove/timing statistics per
+    source into mean-and-range entries. Harmonic agreement is scored against each
+    sequence's own embedded chord track (the real key labels are not stored, so
+    in-key rate is not computed). The result carries both the per-source tables
+    (what the real players do) and a reference-shaped map for comparing a band's
+    output against these ranges by kind.
+    """
+    path = Path(dataset_path)
+    dataset = read_dataset(path)
+    config = dataset.config
+    records = _read_real_pair_records(path)
+    tokenizer = Tokenizer(config)
+
+    # source -> part -> metric -> list of per-sequence values
+    collected: dict[str, dict[str, dict[str, list[float]]]] = defaultdict(
+        lambda: defaultdict(lambda: defaultdict(list))
+    )
+    sequence_counts: dict[str, int] = defaultdict(int)
+    real_sequences = 0
+    skipped_synthetic = 0
+
+    for i, ids in enumerate(dataset.sequences):
+        record = records[i] if i < len(records) else {}
+        if record.get("synthetic"):
+            skipped_synthetic += 1
+            continue
+        real_sequences += 1
+        source = str(record.get("source") or "unknown")
+        sequence_counts[source] += 1
+        score = tokenizer.decode_parts_ids(list(ids))
+        cfn = _real_chart_fn(score.chords, config)
+        for part, notes in score.parts.items():
+            if not notes:
+                continue
+            onsets = list(iter_onsets(tokenizer.encode(list(notes)), config))
+            harmonic = part in HARMONIC_PARTS
+            res = model_free_metrics(
+                onsets, config, key=None, chart=cfn if harmonic else None
+            )
+            for name, metric in res.items():
+                if metric.applicable and metric.value is not None:
+                    collected[source][part][name].append(metric.value)
+
+    by_source: dict[str, dict] = {}
+    reference_sources: dict[str, dict] = {}
+    for source, parts in collected.items():
+        by_source[source] = {}
+        for part, metric_values in parts.items():
+            summaries = {
+                name: summarize(vals) for name, vals in metric_values.items() if vals
+            }
+            if not summaries:
+                continue
+            by_source[source][part] = summaries
+            src_name = f"{source}:{part}"
+            reference_sources[src_name] = {
+                "name": src_name,
+                "kind": PART_SOURCE_KIND.get(part, ""),
+                "metrics": summaries,
+            }
+
+    present_lower = {s.lower() for s in sequence_counts}
+    missing = [s for s in REAL_PAIR_SOURCES if s.lower() not in present_lower]
+    reference = {"schema": "accompanist-real-pair-stats/v1", "sources": reference_sources}
+
+    return RealPairStats(
+        dataset_path=str(path),
+        sources=sorted(sequence_counts),
+        missing=missing,
+        sequence_counts=dict(sequence_counts),
+        real_sequences=real_sequences,
+        skipped_synthetic=skipped_synthetic,
+        by_source=by_source,
+        reference=reference,
+    )
+
+
 def _responsiveness_chart(
     key: Key, performer_beats: float, config: TokenizerConfig
 ) -> ExpectedChart:
@@ -518,6 +683,8 @@ class M2EvaluationResult:
     record: RunRecord
     report_path: Path
     provenance: dict
+    real_pairs: RealPairStats | None = None
+    real_pair_parts: dict[str, PartStat] = field(default_factory=dict)
 
 
 def _headline_metrics(
@@ -535,7 +702,13 @@ def _headline_metrics(
     return flat
 
 
-def _provenance(reference: dict, choruses: int, chart_names: list[str], n_keys: int) -> dict:
+def _provenance(
+    reference: dict,
+    choruses: int,
+    chart_names: list[str],
+    n_keys: int,
+    real_pairs: RealPairStats | None = None,
+) -> dict:
     present = sorted(
         {src.get("name", key) for key, src in reference.get("sources", {}).items()}
     )
@@ -544,7 +717,7 @@ def _provenance(reference: dict, choruses: int, chart_names: list[str], n_keys: 
         for s in DEL5_RHYTHM_SOURCES
         if not any(s.lower() in name.lower() for name in present)
     ]
-    return {
+    prov = {
         "form_material": (
             f"standard-chart renders (exact): {len(chart_names)} progression "
             f"types x {n_keys} keys x {choruses} choruses"
@@ -558,6 +731,20 @@ def _provenance(reference: dict, choruses: int, chart_names: list[str], n_keys: 
             "numbers must be reported separately and never counted as DEL5 progress."
         ),
     }
+    if real_pairs is not None:
+        prov["real_pairs"] = {
+            "dataset": real_pairs.dataset_path,
+            "sources_present": real_pairs.sources,
+            "real_pair_sources_missing": real_pairs.missing,
+            "real_sequences": real_pairs.real_sequences,
+            "skipped_synthetic": real_pairs.skipped_synthetic,
+            "note": (
+                "Real rhythm-section ranges from the stage_c real-source test "
+                "subsets; the band's per-part output is compared against them "
+                "separately and never conflated with the stub/synthetic numbers."
+            ),
+        }
+    return prov
 
 
 def evaluate_m2_checkpoint(
@@ -569,6 +756,7 @@ def evaluate_m2_checkpoint(
     key_pcs: list[int] | None = None,
     choruses: int = 100,
     reference_path: str | Path | None = None,
+    real_pairs_path: str | Path | None = None,
 ) -> M2EvaluationResult:
     """Evaluate one M2 band checkpoint and write the three-group report.
 
@@ -576,6 +764,12 @@ def evaluate_m2_checkpoint(
     checkpoint's band over each and over the DEL6 responsiveness stimuli, scores
     the three groups, writes ``report.md`` and ``metrics.json`` under
     ``out_dir/<run_id>`` and appends a line to ``history_path`` so runs compare.
+
+    When ``real_pairs_path`` points at a real-source stage_c test subset, the real
+    rhythm-section ranges are measured from it (FiloBass/JazzSAMBA/Groove) and the
+    band's per-part output is compared against those real ranges in a separate
+    section. These real numbers are reported apart and never conflated with the
+    committed-reference or synthetic-chart numbers.
     """
     ckpt = load_band_checkpoint(checkpoint_path)
     config = ckpt.config
@@ -594,9 +788,15 @@ def evaluate_m2_checkpoint(
     resp_key = ckpt.key or Key(0, "major")
     responsiveness = band_responsiveness(ckpt.model, config, resp_key)
 
+    real_pairs: RealPairStats | None = None
+    real_pair_parts: dict[str, PartStat] = {}
+    if real_pairs_path is not None:
+        real_pairs = real_pair_statistics(real_pairs_path)
+        real_pair_parts = per_part_statistics(units, config, real_pairs.reference)
+
     names_used = sorted({c.name for c in expectations})
     n_keys = len({c.key_pc for c in expectations})
-    provenance = _provenance(reference, choruses, names_used, n_keys)
+    provenance = _provenance(reference, choruses, names_used, n_keys, real_pairs)
 
     run_id = f"{ckpt.name}-{datetime.now(UTC).strftime('%Y%m%d-%H%M%S-%f')}"
     record = RunRecord(
@@ -615,12 +815,18 @@ def evaluate_m2_checkpoint(
 
     history = load_history(history_path)
     previous = history[-1] if history else None
-    report = render_m2_report(record, form, parts, responsiveness, provenance, previous)
+    report = render_m2_report(
+        record, form, parts, responsiveness, provenance, previous, real_pairs, real_pair_parts
+    )
 
     out = Path(out_dir) / run_id
     out.mkdir(parents=True, exist_ok=True)
     metrics_path = out / "metrics.json"
-    metrics_path.write_text(_metrics_json(record, form, parts, responsiveness, provenance))
+    metrics_path.write_text(
+        _metrics_json(
+            record, form, parts, responsiveness, provenance, real_pairs, real_pair_parts
+        )
+    )
     report_path = out / "report.md"
     report_path.write_text(report)
     append_history(history_path, record)
@@ -632,6 +838,8 @@ def evaluate_m2_checkpoint(
         record=record,
         report_path=report_path,
         provenance=provenance,
+        real_pairs=real_pairs,
+        real_pair_parts=real_pair_parts,
     )
 
 
@@ -641,9 +849,9 @@ def _metrics_json(
     parts: dict[str, PartStat],
     responsiveness: dict,
     provenance: dict,
+    real_pairs: RealPairStats | None = None,
+    real_pair_parts: dict[str, PartStat] | None = None,
 ) -> str:
-    import json
-
     payload = {
         "run": record.to_dict(),
         "provenance": provenance,
@@ -667,6 +875,24 @@ def _metrics_json(
         },
         "responsiveness": responsiveness,
     }
+    if real_pairs is not None:
+        payload["real_pairs"] = {
+            "dataset": real_pairs.dataset_path,
+            "sources": real_pairs.sources,
+            "missing": real_pairs.missing,
+            "sequence_counts": real_pairs.sequence_counts,
+            "real_sequences": real_pairs.real_sequences,
+            "skipped_synthetic": real_pairs.skipped_synthetic,
+            "ranges": real_pairs.by_source,
+            "band_vs_real": {
+                part: {
+                    "metrics": stat.metrics,
+                    "comparisons": stat.comparisons,
+                    "reference_sources": stat.kind_sources,
+                }
+                for part, stat in (real_pair_parts or {}).items()
+            },
+        }
     return json.dumps(payload, indent=2) + "\n"
 
 
@@ -690,6 +916,8 @@ def render_m2_report(
     responsiveness: dict,
     provenance: dict,
     previous: RunRecord | None,
+    real_pairs: RealPairStats | None = None,
+    real_pair_parts: dict[str, PartStat] | None = None,
 ) -> str:
     lines: list[str] = []
     lines.append(f"# M2 evaluation report: {record.run_id}")
@@ -711,6 +939,15 @@ def render_m2_report(
     missing = ", ".join(provenance["del5_rhythm_sources_missing"]) or "none"
     lines.append(f"- DEL5 rhythm sources not found (missing-source rule): {missing}")
     lines.append(f"- {provenance['synthetic_only_note']}")
+    if "real_pairs" in provenance:
+        rp = provenance["real_pairs"]
+        rp_present = ", ".join(rp["sources_present"]) or "none"
+        rp_missing = ", ".join(rp["real_pair_sources_missing"]) or "none"
+        lines.append(
+            f"- Real-pair test subsets: {rp['real_sequences']} real sequences from "
+            f"`{rp['dataset']}` (sources: {rp_present}; missing: {rp_missing})."
+        )
+        lines.append(f"- {rp['note']}")
     lines.append("")
 
     lines.append("## Group 1 — Form and chord-position (standard-chart renders)")
@@ -793,4 +1030,78 @@ def render_m2_report(
                 f"{'yes' if pdata['passed'] else 'no'} |"
             )
     lines.append("")
+
+    if real_pairs is not None:
+        lines.extend(_render_real_pairs(real_pairs, real_pair_parts or {}))
     return "\n".join(lines)
+
+
+def _render_real_pairs(
+    real_pairs: RealPairStats, real_pair_parts: dict[str, PartStat]
+) -> list[str]:
+    """Render the real-pair section: the real ranges, then the band's comparison.
+
+    These are real numbers from the real-source test subsets, kept apart from the
+    standard-chart (Group 1/2) and stub/synthetic numbers above.
+    """
+    lines: list[str] = []
+    lines.append("## Real-pair test subsets — real rhythm-section ranges (DEL5)")
+    lines.append("")
+    counts = ", ".join(
+        f"{src} ({n})" for src, n in sorted(real_pairs.sequence_counts.items())
+    )
+    lines.append(
+        f"- Measured on {real_pairs.real_sequences} real sequences: {counts or 'none'} "
+        f"(skipped {real_pairs.skipped_synthetic} synthetic)."
+    )
+    lines.append(
+        "- These are the real ranges; the band's per-part output is compared "
+        "against them below. The authoritative DEL5 verdict is produced next "
+        "cycle on the stage_c fine-tuned checkpoint, not on this one."
+    )
+    lines.append("")
+    lines.append("### Real ranges by source and part")
+    lines.append("")
+    if not real_pairs.by_source:
+        lines.append("No real-pair statistics produced.")
+        lines.append("")
+    for source in sorted(real_pairs.by_source):
+        for part in sorted(real_pairs.by_source[source]):
+            summaries = real_pairs.by_source[source][part]
+            lines.append(f"#### {source} / {part}")
+            lines.append("")
+            lines.append("| Metric | Mean | Range (10–90 pct) | n |")
+            lines.append("| --- | --- | --- | --- |")
+            for name in sorted(summaries):
+                s = summaries[name]
+                lines.append(
+                    f"| {name} | {_fmt(s['mean'])} | "
+                    f"[{s['low']:.4f}, {s['high']:.4f}] | {s['n']} |"
+                )
+            lines.append("")
+
+    lines.append("### Band output vs the real ranges")
+    lines.append("")
+    if not real_pair_parts:
+        lines.append("No band parts to compare.")
+        lines.append("")
+        return lines
+    for part in sorted(real_pair_parts):
+        stat = real_pair_parts[part]
+        srcs = ", ".join(stat.kind_sources) or "none"
+        lines.append(f"#### {part} (real ranges: {srcs})")
+        lines.append("")
+        lines.append("| Metric | Band value | Real range | Within? |")
+        lines.append("| --- | --- | --- | --- |")
+        for name in sorted(stat.metrics):
+            value = stat.metrics[name]
+            comp = stat.comparisons.get(name)
+            if comp and comp["ranges"]:
+                for rng in comp["ranges"]:
+                    ref = f"[{rng['low']:.4f}, {rng['high']:.4f}] ({rng['source']})"
+                    verdict = "within" if rng["within"] else "outside"
+                    lines.append(f"| {name} | {_fmt(value)} | {ref} | {verdict} |")
+            else:
+                lines.append(f"| {name} | {_fmt(value)} | — | — |")
+        lines.append("")
+    return lines
