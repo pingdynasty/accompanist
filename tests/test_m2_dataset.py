@@ -442,3 +442,109 @@ def test_aebersold_fold_stays_tune_disjoint_across_sources(tmp_path, config, tok
     by_split = split_band_pairs([aeb, fb], seed=0, holdout=holdout)
     assert {p.source for p in by_split["test"]} == {"aebersold", "filobass"}
     assert by_split["train"] == [] and by_split["validation"] == []
+
+
+# -- Mixed/replay fine-tune split (DEL5 lever (b)) --------------------------
+def _syn_pair(config, tokenizer, name, *, source="weimar", stage="b", n=12):
+    """One synthetic band pair for a named tune (a stand-in stage (a)/(b) pair)."""
+    notes = [Note(50 + (i % 10), 80, float(i), float(i) + 1.0) for i in range(n)]
+    score = make_band_score({"bass": notes, "piano": notes}, config)
+    return make_band_pair(
+        score,
+        tokenizer,
+        source=source,
+        tune_id=name,
+        synthetic=True,
+        stage=stage,
+        split_group=f"tune:{name.casefold()}",
+    )
+
+
+def _write_stage_fixture(path, config, tokenizer, pairs):
+    return write_band_dataset(path, pairs, config, seed=0)
+
+
+def test_build_mixed_split_composition_and_readback(tmp_path, config, tokenizer):
+    real = [_aeb_pair(config, tokenizer, f"Real {i}") for i in range(12)]
+    synth = [_syn_pair(config, tokenizer, f"Synth {i}") for i in range(40)]
+    real_summary = _write_stage_fixture(tmp_path / "real", config, tokenizer, real)
+    _write_stage_fixture(tmp_path / "synth", config, tokenizer, synth)
+
+    out = tmp_path / "mix"
+    summary = builder.build_mixed_split(
+        tmp_path / "real", [tmp_path / "synth"], out, config, tokenizer, ratio=1.0, seed=0
+    )
+
+    # Real pairs are taken whole per split; synthetic is sampled at ratio 1:1.
+    for split in ("train", "validation"):
+        real_n = real_summary["splits"][split]["pairs"]
+        assert summary["splits"][split]["real_pairs"] == real_n
+        assert summary["splits"][split]["synth_pairs"] == round(1.0 * real_n)
+        assert not summary["splits"][split]["synth_oversampled"]
+        assert summary["splits"][split]["real_by_source"].get("aebersold") == real_n
+        assert set(summary["splits"][split]["synth_by_source"]) <= {"weimar"}
+    # The test split is the real test pairs unchanged (no synthetic).
+    assert summary["splits"]["test"]["synth_pairs"] == 0
+    assert summary["splits"]["test"]["pairs"] == real_summary["splits"]["test"]["pairs"]
+
+    # Every mixed split dir reads back with the band vocabulary and part set intact.
+    for split in ("train", "validation", "test"):
+        ds = read_dataset(out / split)
+        assert len(Vocabulary(ds.config)) == len(tokenizer.vocab)
+        assert list(ds.config.part_names) == list(tokenizer.config.part_names)
+        assert all(0 <= i < len(tokenizer.vocab) for s in ds.sequences for i in s)
+
+
+def test_build_mixed_split_oversamples_a_small_synth_pool(tmp_path, config, tokenizer):
+    real = [_aeb_pair(config, tokenizer, f"Real {i}") for i in range(12)]
+    synth = [_syn_pair(config, tokenizer, f"Synth {i}") for i in range(4)]
+    _write_stage_fixture(tmp_path / "real", config, tokenizer, real)
+    _write_stage_fixture(tmp_path / "synth", config, tokenizer, synth)
+
+    summary = builder.build_mixed_split(
+        tmp_path / "real", [tmp_path / "synth"], tmp_path / "mix", config, tokenizer,
+        ratio=3.0, seed=0,
+    )
+    train = summary["splits"]["train"]
+    # Target 3x the real count exceeds the tiny synthetic pool, so it oversamples.
+    assert train["synth_pairs"] == round(3.0 * train["real_pairs"])
+    assert train["synth_pairs"] > train["synth_pool"]
+    assert train["synth_oversampled"] is True
+
+
+def test_build_mixed_split_vocab_mismatch_fails_loudly(tmp_path, config, tokenizer):
+    real = [_aeb_pair(config, tokenizer, f"Real {i}") for i in range(6)]
+    synth = [_syn_pair(config, tokenizer, f"Synth {i}") for i in range(6)]
+    _write_stage_fixture(tmp_path / "real", config, tokenizer, real)
+    _write_stage_fixture(tmp_path / "synth", config, tokenizer, synth)
+    # Corrupt the synthetic train tokenizer meta so the vocab/part set no longer
+    # matches the band config; the mix must refuse rather than fold bad ids.
+    meta_path = tmp_path / "synth" / "train" / "meta.json"
+    meta = json.loads(meta_path.read_text())
+    meta["tokenizer"]["max_pitch"] = meta["tokenizer"]["max_pitch"] + 1
+    meta_path.write_text(json.dumps(meta))
+    with pytest.raises(ValueError, match="does not match"):
+        builder.build_mixed_split(
+            tmp_path / "real", [tmp_path / "synth"], tmp_path / "mix", config,
+            tokenizer, ratio=1.0, seed=0,
+        )
+
+
+def test_build_mixed_split_rejects_tune_leak_across_train_val(tmp_path, config, tokenizer):
+    # Hand-build stage dirs that put the SAME tune in both train and validation,
+    # which must never survive into the mix. (write_band_dataset would never do
+    # this; this exercises the guard directly.)
+    leak = _aeb_pair(config, tokenizer, "Leak Tune")
+    other = _aeb_pair(config, tokenizer, "Other Tune")
+    builder._write_band_split_dir(tmp_path / "real" / "train", "train", [leak], config)
+    builder._write_band_split_dir(
+        tmp_path / "real" / "validation", "validation", [leak], config
+    )
+    builder._write_band_split_dir(tmp_path / "real" / "test", "test", [other], config)
+    synth = [_syn_pair(config, tokenizer, f"Synth {i}") for i in range(6)]
+    _write_stage_fixture(tmp_path / "synth", config, tokenizer, synth)
+    with pytest.raises(ValueError, match="leak across train/validation"):
+        builder.build_mixed_split(
+            tmp_path / "real", [tmp_path / "synth"], tmp_path / "mix", config,
+            tokenizer, ratio=1.0, seed=0,
+        )

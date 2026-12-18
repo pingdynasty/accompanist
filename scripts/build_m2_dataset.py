@@ -45,6 +45,7 @@ import argparse
 import json
 import math
 import os
+import random
 import sys
 import tempfile
 from collections.abc import Callable, Iterable, Sequence
@@ -58,7 +59,7 @@ from accompanist.charts import (  # noqa: E402
     chart_to_mma,
     make_render_set,
 )
-from accompanist.dataset import tokenizer_config_to_dict  # noqa: E402
+from accompanist.dataset import DATASET_FORMAT, tokenizer_config_to_dict  # noqa: E402
 from accompanist.duet import (  # noqa: E402
     RECORDS_NAME,
     SOURCE_FILOBASS,
@@ -691,6 +692,230 @@ def build_stage_c(
 
 
 # ---------------------------------------------------------------------------
+# Mixed fine-tune split (DEL5 lever (b): replay/mixed fine-tune).
+# ---------------------------------------------------------------------------
+def read_prebuilt_band_pairs(
+    stage_dir: Path,
+    config: TokenizerConfig,
+    tokenizer: Tokenizer,
+    *,
+    splits: Sequence[str] = ("train", "validation", "test"),
+    min_len: int = 16,
+) -> dict[str, list[BandPair]]:
+    """Read back the band pairs of a pre-built stage dataset, one list per split.
+
+    Generalises the read-back :func:`aebersold_tier1_pairs` does to any band
+    source so the mixed fine-tune split (DEL5 lever (b)) can recombine
+    already-built ``$RUNS_DIR`` stage directories without rebuilding or
+    re-rendering them. Pairs are read READ-ONLY, keeping each pair's
+    ``source``/``tune_id``/``synthetic``/``stage``/``key``/``split_group`` so the
+    recombination preserves the pre-built tune-disjoint split.
+
+    Every split's tokenizer meta must equal the band config's
+    (:func:`_expected_band_meta`) and its rebuilt vocabulary the stage vocab, or
+    the combined ids would be out of range; a mismatch raises :class:`ValueError`
+    loudly (the vocab/part-set assertion the mix requires).
+    """
+    expected_meta = _expected_band_meta(config)
+    expected_vocab = len(tokenizer.vocab)
+    out: dict[str, list[BandPair]] = {}
+    for split in splits:
+        split_dir = stage_dir / split
+        meta_path = split_dir / "meta.json"
+        seq_path = split_dir / "sequences.jsonl"
+        rec_path = split_dir / RECORDS_NAME
+        if not meta_path.is_file() or not seq_path.is_file():
+            raise ValueError(f"stage dataset at {stage_dir} is missing split {split!r}")
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        tok_meta = meta.get("tokenizer")
+        if tok_meta != expected_meta:
+            raise ValueError(
+                f"stage {stage_dir} split {split!r} tokenizer meta does not match the "
+                f"band config (part_names/vocab must be identical to mix); got {tok_meta!r}"
+            )
+        rebuilt_vocab = len(Tokenizer(tokenizer_meta_to_config(tok_meta)).vocab)
+        if rebuilt_vocab != expected_vocab:
+            raise ValueError(
+                f"stage {stage_dir} split {split!r} vocab {rebuilt_vocab} != "
+                f"band vocab {expected_vocab}"
+            )
+        seqs = _read_jsonl(seq_path)
+        recs = _read_jsonl(rec_path) if rec_path.is_file() else [{}] * len(seqs)
+        if len(seqs) != len(recs):
+            raise ValueError(
+                f"stage {stage_dir} split {split!r}: {len(seqs)} sequences but "
+                f"{len(recs)} records"
+            )
+        pairs: list[BandPair] = []
+        for ids, rec in zip(seqs, recs, strict=True):
+            if len(ids) < min_len:
+                continue
+            pairs.append(
+                BandPair(
+                    ids=[int(i) for i in ids],
+                    source=rec.get("source", ""),
+                    tune_id=rec.get("tune_id", ""),
+                    synthetic=bool(rec.get("synthetic", False)),
+                    stage=rec.get("stage", ""),
+                    key=rec.get("key", ""),
+                    split_group=rec.get("split_group", ""),
+                )
+            )
+        out[split] = pairs
+    return out
+
+
+def _count_by_source(pairs: Sequence[BandPair]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for pair in pairs:
+        counts[pair.source] = counts.get(pair.source, 0) + 1
+    return dict(sorted(counts.items()))
+
+
+def _write_band_split_dir(
+    split_dir: Path, split: str, pairs: Sequence[BandPair], config: TokenizerConfig
+) -> None:
+    """Write one ``accompanist-idseq-v1`` band split dir (meta/sequences/records).
+
+    Mirrors the per-split layout :func:`accompanist.duet.write_band_dataset`
+    emits so the M2 trainer reads it unchanged: ``meta.json`` carries the band
+    tokenizer meta (``part_names`` included), ``sequences.jsonl`` the ids and
+    ``records.jsonl`` the aligned sidecar.
+    """
+    split_dir.mkdir(parents=True, exist_ok=True)
+    with (split_dir / "sequences.jsonl").open("w") as fh:
+        for pair in pairs:
+            fh.write(json.dumps([int(i) for i in pair.ids]) + "\n")
+    meta = {
+        "split": split,
+        "format": DATASET_FORMAT,
+        "tokenizer": _expected_band_meta(config),
+        "num_sequences": len(pairs),
+    }
+    (split_dir / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+    with (split_dir / RECORDS_NAME).open("w") as fh:
+        for pair in pairs:
+            fh.write(
+                json.dumps(
+                    {
+                        "source": pair.source,
+                        "tune_id": pair.tune_id,
+                        "synthetic": pair.synthetic,
+                        "stage": pair.stage,
+                        "key": pair.key,
+                        "split_group": pair.split_group,
+                    }
+                )
+                + "\n"
+            )
+
+
+def build_mixed_split(
+    real_dir: Path,
+    synth_dirs: Sequence[Path],
+    out_dir: Path,
+    config: TokenizerConfig,
+    tokenizer: Tokenizer,
+    *,
+    ratio: float,
+    seed: int = 0,
+    min_len: int = 16,
+    mix_splits: Sequence[str] = ("train", "validation"),
+) -> dict:
+    """Assemble the DEL5 lever-(b) replay/mixed fine-tune split under ``out_dir``.
+
+    Interleaves ALL of the real pairs in ``real_dir`` with a seeded sample of the
+    synthetic pairs in ``synth_dirs`` at ``ratio`` synthetic pairs per real pair,
+    per split, preserving each source's pre-built tune-disjoint split (real
+    ``train`` with synthetic ``train``, real ``validation`` with synthetic
+    ``validation``), so no tune leaks across train/validation. The ``test`` split
+    is the real ``real_dir`` test pairs unchanged — the mix is a training split,
+    and the authoritative DEL5 re-score uses the preserved real test set, not
+    this one.
+
+    All inputs are read read-only and must share the band vocab/part set, or
+    :func:`read_prebuilt_band_pairs` raises loudly. When the target synthetic
+    count exceeds the unique pool the sample oversamples with replacement (the
+    summary records ``synth_oversampled``); the training exposure to a source is
+    its pair count in the pool, so ``ratio`` is a per-pair replay weight.
+    """
+    real = read_prebuilt_band_pairs(real_dir, config, tokenizer, min_len=min_len)
+    synth_by_dir = [
+        read_prebuilt_band_pairs(d, config, tokenizer, min_len=min_len)
+        for d in synth_dirs
+    ]
+    rng = random.Random(seed)
+    summary: dict = {
+        "format": DATASET_FORMAT,
+        "part_names": list(config.part_names),
+        "real_dir": str(real_dir),
+        "synth_dirs": [str(d) for d in synth_dirs],
+        "ratio_synth_per_real": ratio,
+        "seed": seed,
+        "splits": {},
+    }
+    for split in mix_splits:
+        real_pairs = list(real.get(split, []))
+        synth_pool = [p for s in synth_by_dir for p in s.get(split, [])]
+        n_synth = round(ratio * len(real_pairs))
+        oversampled = False
+        if not synth_pool or n_synth <= 0:
+            sampled: list[BandPair] = []
+        elif n_synth <= len(synth_pool):
+            sampled = rng.sample(synth_pool, n_synth)
+        else:
+            sampled = list(synth_pool) + rng.choices(
+                synth_pool, k=n_synth - len(synth_pool)
+            )
+            oversampled = True
+        combined = real_pairs + sampled
+        rng.shuffle(combined)
+        _write_band_split_dir(out_dir / split, split, combined, config)
+        real_groups = {p.split_group for p in real_pairs if p.split_group}
+        synth_groups = {p.split_group for p in sampled if p.split_group}
+        summary["splits"][split] = {
+            "pairs": len(combined),
+            "real_pairs": len(real_pairs),
+            "synth_pairs": len(sampled),
+            "synth_pool": len(synth_pool),
+            "synth_oversampled": oversampled,
+            "real_tokens": sum(len(p.ids) for p in real_pairs),
+            "synth_tokens": sum(len(p.ids) for p in sampled),
+            "real_by_source": _count_by_source(real_pairs),
+            "synth_by_source": _count_by_source(sampled),
+            "split_groups": len(real_groups | synth_groups),
+        }
+    if "test" in real:
+        _write_band_split_dir(out_dir / "test", "test", real["test"], config)
+        summary["splits"]["test"] = {
+            "pairs": len(real["test"]),
+            "real_pairs": len(real["test"]),
+            "synth_pairs": 0,
+            "note": "real test only (preserved for the next-cycle re-score)",
+        }
+    # Tune-disjointness: a named tune must not appear in both train and
+    # validation. (Groove pairs carry no split_group and cannot leak a tune.)
+    groups_by_split = {
+        split: {
+            p.split_group
+            for src in ([real] + synth_by_dir)
+            for p in src.get(split, [])
+            if p.split_group
+        }
+        for split in mix_splits
+    }
+    if "train" in groups_by_split and "validation" in groups_by_split:
+        leaked = groups_by_split["train"] & groups_by_split["validation"]
+        if leaked:
+            raise ValueError(
+                f"tune(s) leak across train/validation in the mix: {sorted(leaked)}"
+            )
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    return summary
+
+
+# ---------------------------------------------------------------------------
 # Holdout, CLI and main.
 # ---------------------------------------------------------------------------
 def load_holdout_titles(path: Path) -> list[str]:
@@ -773,11 +998,78 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="FiloBass-verified holdout JSON (default: "
         "$DATA_DIR/aebersold/filobass_verified.json if present)",
     )
+    # DEL5 lever (b): mixed/replay fine-tune split. --mix short-circuits the
+    # stage build and instead recombines already-built $RUNS_DIR stage dirs.
+    parser.add_argument(
+        "--mix",
+        action="store_true",
+        help="build a mixed/replay fine-tune split from pre-built stage dirs "
+        "(DEL5 lever (b)); ignores the stage-build flags",
+    )
+    parser.add_argument(
+        "--mix-real",
+        default=None,
+        help="real-pair stage dir for --mix (default: $RUNS_DIR/m2_band_full/stage_c_aeb)",
+    )
+    parser.add_argument(
+        "--mix-synth",
+        nargs="+",
+        default=None,
+        help="synthetic-pair stage dir(s) to replay for --mix "
+        "(default: $RUNS_DIR/m2_band_full/stage_b)",
+    )
+    parser.add_argument(
+        "--mix-ratio",
+        type=float,
+        default=1.0,
+        help="synthetic pairs per real pair in the mix (1.0 = 1:1 real:synthetic)",
+    )
     return parser.parse_args(argv)
+
+
+def _run_mix(args: argparse.Namespace) -> int:
+    """Build the DEL5 lever-(b) mixed fine-tune split from pre-built stage dirs."""
+    runs = os.environ.get("RUNS_DIR")
+    default_base = Path(runs) / "m2_band_full" if runs else None
+    real_dir = (
+        Path(args.mix_real)
+        if args.mix_real
+        else (default_base / "stage_c_aeb" if default_base else None)
+    )
+    synth_dirs = (
+        [Path(p) for p in args.mix_synth]
+        if args.mix_synth
+        else ([default_base / "stage_b"] if default_base else None)
+    )
+    if real_dir is None or synth_dirs is None:
+        raise SystemExit("set RUNS_DIR or pass --mix-real and --mix-synth")
+    if not args.out:
+        if default_base is None:
+            raise SystemExit("set RUNS_DIR or pass --out for the mix output")
+        out = default_base / "stage_c_mix"
+    else:
+        out = Path(args.out)
+    config = band_tokenizer_config(max_choruses=args.max_choruses)
+    tokenizer = Tokenizer(config)
+    summary = build_mixed_split(
+        real_dir,
+        synth_dirs,
+        out,
+        config,
+        tokenizer,
+        ratio=args.mix_ratio,
+        seed=args.seed,
+        min_len=args.min_len,
+    )
+    print(f"build_m2_dataset --mix: wrote {out}")
+    print(json.dumps(summary, indent=2))
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.mix:
+        return _run_mix(args)
     if not args.data_dir:
         raise SystemExit("set DATA_DIR or pass --data-dir")
     data_dir = Path(args.data_dir)

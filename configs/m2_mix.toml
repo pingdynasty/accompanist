@@ -1,0 +1,93 @@
+# M2 mixed/replay fine-tune config (DEL5 lever (b)). A SEPARATE config from
+# configs/m2.toml (the lever-(a) Aebersold-thickened stage (c) fine-tune), which
+# stays intact for reproducibility. This run holds the stage-(a)/(b) chart
+# harmony (DEL5 criterion 1) while adapting real feel and repairing the
+# drum-density regression, by REPLAYING synthetic-harmony batches alongside the
+# real fine-tune instead of fine-tuning on the real set alone.
+#
+# Why replay: the cycle-27 re-score showed lever (a) moved criterion 1 the right
+# way for the first time (chord-position error 0.520->0.474, chord-tone agreement
+# 0.387->0.602) and reversed the cycle-24 harmonic regression (bass chord-tone
+# 0.400->0.755), while holding responsiveness 3/3 -- but did NOT close criterion
+# 1 and flipped drum density to too sparse (3.76, under the Groove floor). Cycles
+# 22-23 also showed that fine-tuning on the Groove-dominated real set alone
+# ERODES the chart harmony learned in stages (a)/(b). Lever (b) counters that
+# erosion by interleaving the synthetic chart-harmony + coupling pairs (stage_b)
+# with the real pairs, so the real feel adapts without the harmony drifting, and
+# the dense MMA synthetic drums re-densify the drum part the Groove-dominated
+# real set thinned.
+#
+# The mixed split is built from the ALREADY-BUILT $RUNS_DIR stage dirs (no
+# re-render, no $DATA_DIR access), read-only, by build_m2_dataset.py --mix:
+#   python scripts/build_m2_dataset.py --mix --mix-ratio 1.0
+#   # -> $RUNS_DIR/m2_band_full/stage_c_mix/{train,validation,test}
+# It interleaves ALL of stage_c_aeb's real pairs with a seeded 1:1 sample of
+# stage_b's synthetic (Weimar-over-MMA coupled) pairs, PER SPLIT, so the
+# pre-built tune-disjoint split is preserved (real train with synth train, real
+# validation with synth validation; the build asserts no tune leaks across
+# train/validation and that every stage dir shares the band vocab 329 / part
+# set, failing loudly on a mismatch). train = 2400 pairs (1200 real + 1200
+# synth); validation = 74 pairs (37 real + 37 synth), the held-out MIXED val
+# logged below; test = the 113 real stage_c_aeb test pairs unchanged (the
+# authoritative re-score next cycle uses the preserved stage_c_aeb/test, NOT this
+# mix). Ratio 1:1 chosen as a balanced, no-oversampling first pull (synthetic
+# pool is finite: stage_b train 1595, so >1:1.3 would need oversampling);
+# see reports/del5-m2-train.md (cycle 28) for the ratio sweep.
+#
+# Seed a NEW run (m2-band-003) from a COPY of m2-band-001's end-of-stage-b
+# checkpoint step_028601 so m2-band-001 (step_028601/step_029400) and m2-band-002
+# (step_029550) stay read-only and the current DEL5 operating points are
+# preserved (the runner's --resume loads the highest-step checkpoint in the
+# run's own checkpoints/):
+#   mkdir -p "$RUNS_DIR/m2-band-003/checkpoints"
+#   cp "$RUNS_DIR/m2-band-001/checkpoints/step_028601.ckpt" \
+#      "$RUNS_DIR/m2-band-003/checkpoints/"
+#   make train ARGS="--config configs/m2_mix.toml --run-id m2-band-003 \
+#       --max-minutes 140 --resume"
+#   make train-wait RUN=m2-band-003   # foreground, rerun until exit 0
+model = "m2"
+# Bounded fine-tune: resume from step 28601 and extend by 949 steps to 29550,
+# matching the cycle-25 lever-(a) budget for comparability (the 150-step cadence
+# below is one pair-epoch over the 2400-pair mix; 949 steps is ~6 pair-epochs of
+# both the real and the replayed-synthetic pairs, since batches are 50/50 by pair
+# at ratio 1:1). The runner stops at this step count (a clean, resumable finish);
+# the --max-minutes passed to `make train` is a safety cap above it. The held-out
+# MIXED validation (logged every val_every_steps) picks the stopping point:
+# prefer the best-validation checkpoint and extend (raise `steps`, same --resume)
+# only while validation is still improving -- but note val loss and the DEL5
+# chart-harmony metric DIVERGE (cycle 23), so the authoritative re-score next
+# cycle, not val loss, is the DEL5 judge.
+steps = 29550
+seed = 0
+# Per-pair-epoch checkpoints so the short run keeps intermediate checkpoints
+# (the 10-minute cadence would otherwise write only the final one), letting the
+# best-validation checkpoint be picked; aligned with val_every_steps so every
+# checkpoint has a logged val loss.
+checkpoint_every_steps = 150
+
+# Trainer extras (see accompanist.training.trainer.M2Trainer / M1Trainer).
+# The mixed/replay fine-tune train split (DEL5 lever (b)).
+dataset = "$RUNS_DIR/m2_band_full/stage_c_mix/train"
+# Held-out MIXED validation split (37 real + 37 synth), logged every
+# val_every_steps so the fine-tune's stopping point is judged on a held-out mix.
+# The real-only stage_c_aeb/validation curve is reported too (computed read-only
+# per kept checkpoint after the run); see reports/del5-m2-train.md (cycle 28).
+val_dataset = "$RUNS_DIR/m2_band_full/stage_c_mix/validation"
+val_every_steps = 150
+device = "mps"
+position = "rotary"
+d_model = 256
+n_layers = 4
+n_heads = 4
+d_ff = 1024
+# Under rotary, max_seq_len is only a cache/validation bound, not a trained
+# table, so it may equal seq_len. Start batch_size at 16 and lower it first if a
+# run hits the memory cap (never raise the MPS watermark).
+max_seq_len = 1024
+seq_len = 1024
+batch_size = 16
+lr = 1e-4
+weight_decay = 0.01
+grad_clip = 1.0
+eval_key_tonic = 0
+eval_key_mode = "major"
