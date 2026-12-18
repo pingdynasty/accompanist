@@ -82,6 +82,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "them in a separate report section."
         ),
     )
+    parser.add_argument(
+        "--filobass-charts",
+        help=(
+            "M2: FiloBass root (or its musicxml/ directory) of charted scores. "
+            "Measures the real bass harmonic-agreement range from the chord "
+            "symbols the aligned stems lack, folded into the real-pair section. "
+            "Used with --real-pairs."
+        ),
+    )
+    parser.add_argument(
+        "--max-decode-bars",
+        type=int,
+        default=None,
+        help=(
+            "M2: cap the bars a trained band decodes per unit so the "
+            "form/chord-position scan stays tractable (the realized coverage is "
+            "recorded in the report). Every decoded beat is still judged."
+        ),
+    )
     return parser.parse_args(argv)
 
 
@@ -123,6 +142,8 @@ def main(argv: list[str] | None = None) -> int:
             choruses=args.choruses,
             reference_path=args.reference,
             real_pairs_path=args.real_pairs,
+            filobass_charts_path=args.filobass_charts,
+            max_decode_bars=args.max_decode_bars,
         )
         print(f"eval (M2): wrote {result.report_path}")
         print(f"  form.chord_position_error_rate: {_fmt(result.form.chord_position_error_rate)}")
@@ -136,6 +157,10 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 f"  real-pair sources: {rp.sources} "
                 f"({rp.real_sequences} real sequences)"
+            )
+            print(
+                f"  harmonic-agreement sources: {rp.harmonic_sources or 'none'}; "
+                f"groove-only: {rp.groove_only_sources or 'none'}"
             )
         return 0
 

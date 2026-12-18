@@ -55,6 +55,12 @@ from .model import (
     load_checkpoint,
     save_stub_checkpoint,
 )
+from .real_harmony import (
+    HarmonicAgreement,
+    chord_tones_from_kind,
+    filobass_harmonic_agreement,
+    score_bass_chord_tone_rate,
+)
 from .reference import (
     DEFAULT_REFERENCE_PATH,
     load_reference,
@@ -80,6 +86,10 @@ __all__ = [
     "chord_tone_rate",
     "groove_statistics",
     "model_free_metrics",
+    "HarmonicAgreement",
+    "chord_tones_from_kind",
+    "filobass_harmonic_agreement",
+    "score_bass_chord_tone_rate",
     "OnsetEvent",
     "iter_onsets",
     "Key",
