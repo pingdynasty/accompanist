@@ -14,21 +14,43 @@
 # The staged schedule (design Decision 3) is pretrain -> coupled -> real
 # fine-tune. It is driven ACROSS CYCLES by resuming this run against successive
 # stage splits rather than by one config: point `dataset` at the stage's build
-# output, run to the cycle cap, then in a later cycle repoint `dataset` at the
-# next stage's split and continue with --resume from the latest checkpoint. The
-# run is now on stage (b) (Weimar-over-MMA performer-coupled band); stage (a)
-# MMA-empty-performer pretrain ran to the cap in cycle 19. Next is the stage (c)
-# real-source split ($RUNS_DIR/m2_band_full/stage_c/train). Capacity stays at the
-# M1 size to start; raise d_model/n_layers only if the pretrain visibly underfits
-# (design Decision 1).
+# output, run to the stage's budget, then in a later cycle repoint `dataset` at
+# the next stage's split and continue with --resume from the latest checkpoint.
+# The run is now on stage (c), the real-source fine-tune (feel/microtiming):
+# stage (a) MMA-empty-performer pretrain ran to the cap in cycle 19 and stage (b)
+# Weimar-over-MMA performer-coupled band in cycle 20 (step 28601). Stage (c) is a
+# FINE-TUNE on a small real set (1164 real pairs, Groove-dominated), not a
+# from-scratch stage, so it is deliberately BOUNDED: `lr` is lowered to 1e-4 (from
+# the 3e-4 pretrain LR) to adapt real feel without forgetting the harmony/form/
+# coupling learned in stages (a)/(b), and `steps` caps the run to ~3 epochs over
+# stage_c (~259 token-coverage steps/epoch at batch 16) rather than grinding to
+# the wall-clock cap and overfitting. `val_dataset`/`val_every_steps` log the
+# held-out stage_c validation loss so the stopping point can be judged, and
+# `checkpoint_every_steps` keeps per-epoch checkpoints for this short run.
+# Capacity stays at the M1 size (design Decision 1); raise d_model/n_layers only
+# if the pretrain visibly underfits.
 model = "m2"
-steps = 2000000
+# Bounded fine-tune budget: resume step 28601 + ~800 steps (~3 epochs over
+# stage_c). The runner stops at this step count (a clean, resumable finish); the
+# --max-minutes passed to `make train` is only a safety cap above it. Next cycle,
+# repoint `dataset`/`val_dataset` at the next target and raise `steps` again.
+steps = 29400
 seed = 0
+# Per-epoch checkpoints so a short run keeps intermediate checkpoints (the
+# 10-minute cadence would otherwise write only the final one), letting the
+# best-validation checkpoint be picked. ~260 steps ~= one stage_c epoch.
+checkpoint_every_steps = 260
 
 # Trainer extras (see accompanist.training.trainer.M2Trainer / M1Trainer).
-# Stage (b) coupled split; repoint at $RUNS_DIR/m2_band_full/<stage>/train across
-# cycles (next stage_c) and continue the run with --resume.
-dataset = "$RUNS_DIR/m2_band_full/stage_b/train"
+# Stage (c) real-source fine-tune split; repoint `dataset`/`val_dataset` at
+# $RUNS_DIR/m2_band_full/<stage>/{train,validation} across cycles and continue
+# the run with --resume.
+dataset = "$RUNS_DIR/m2_band_full/stage_c/train"
+# Held-out stage_c validation split; the runner logs its loss every
+# val_every_steps so the fine-tune's stopping point is judged on real pairs, not
+# the train loss. ~130 steps ~= half a stage_c epoch.
+val_dataset = "$RUNS_DIR/m2_band_full/stage_c/validation"
+val_every_steps = 130
 device = "mps"
 position = "rotary"
 d_model = 256
@@ -43,7 +65,7 @@ d_ff = 1024
 max_seq_len = 1024
 seq_len = 1024
 batch_size = 16
-lr = 3e-4
+lr = 1e-4
 weight_decay = 0.01
 grad_clip = 1.0
 eval_key_tonic = 0

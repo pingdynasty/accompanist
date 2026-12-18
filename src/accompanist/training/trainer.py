@@ -164,6 +164,10 @@ class M1Trainer:
     Recognised ``extra`` keys (all optional except ``dataset``):
 
     - ``dataset`` (str, required): path to the dataset directory.
+    - ``val_dataset`` (str): path to a held-out validation dataset directory
+      (a sibling split from the same build). When set and the runner is given a
+      ``val_every_steps`` cadence, the run logs periodic validation loss; unset
+      (gates, tests, the from-scratch stages) it adds no work.
     - ``device`` (str): ``"cpu"`` (default), ``"mps"`` or ``"cuda"``; also read
       from ``$ACCOMPANIST_DEVICE``. Tests and gates leave it unset and run on CPU.
     - ``seq_len`` (int): training window length in tokens (default 128).
@@ -216,6 +220,17 @@ class M1Trainer:
         vocab_size = len(vocab)
         self._pad_id = vocab.id_of(Token(TokenType.PAD))
         self._sequences = dataset.sequences
+
+        # Optional held-out validation split for periodic validation-loss logging
+        # (the runner calls validate() when a config sets val_every_steps). The
+        # split is a sibling dataset directory from the same build, so its
+        # vocabulary matches; gates and tests set no val_dataset, so validate()
+        # stays dormant there.
+        self._val_sequences: list = []
+        val_path = extra.get("val_dataset")
+        if val_path:
+            val_path = os.path.expanduser(os.path.expandvars(str(val_path)))
+            self._val_sequences = list(read_dataset(val_path).sequences)
 
         self._device = _resolve_device(extra.get("device"))
 
@@ -299,6 +314,64 @@ class M1Trainer:
         self.step_index += 1
         self._loss = float(loss.detach().cpu())
         return self._loss
+
+    def validate(self) -> float | None:
+        """Mean next-token cross-entropy over the held-out validation split.
+
+        Returns ``None`` when no ``val_dataset`` was configured, so the runner
+        skips logging. Deterministic and grad-free: it tiles each validation
+        sequence into consecutive ``seq_len``-stride windows, averages the loss
+        over the non-pad targets, and restores the model's training mode. The
+        split is small (a handful of real pairs), so one call is cheap; it never
+        runs in a gate (gates set no ``val_dataset``).
+        """
+        import torch
+
+        if not self._val_sequences:
+            return None
+
+        window = self._seq_len + 1
+        was_training = self._model.training
+        self._model.eval()
+        total_loss = 0.0
+        total_count = 0
+
+        def consume(rows: list[list[int]]) -> None:
+            nonlocal total_loss, total_count
+            if not rows:
+                return
+            ids = torch.tensor(rows, dtype=torch.long, device=self._device)
+            logits = self._model(ids)
+            logits = logits[:, :-1, :].reshape(-1, self._model_config.vocab_size)
+            targets = ids[:, 1:].reshape(-1)
+            loss = torch.nn.functional.cross_entropy(
+                logits, targets, ignore_index=self._pad_id, reduction="sum"
+            )
+            total_loss += float(loss.detach().cpu())
+            total_count += int((targets != self._pad_id).sum().cpu())
+
+        try:
+            with torch.no_grad():
+                batch: list[list[int]] = []
+                for seq in self._val_sequences:
+                    if len(seq) < 2:
+                        continue
+                    for start in range(0, len(seq) - 1, self._seq_len):
+                        chunk = list(seq[start : start + window])
+                        if len(chunk) < window:
+                            chunk = chunk + [self._pad_id] * (window - len(chunk))
+                        batch.append(chunk)
+                        if len(batch) >= self._batch_size:
+                            consume(batch)
+                            batch = []
+                consume(batch)
+        finally:
+            if was_training:
+                self._model.train()
+
+        if total_count == 0:
+            return None
+        return total_loss / total_count
 
     def save(self, path: Path) -> None:
         import torch

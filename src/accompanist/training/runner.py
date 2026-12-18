@@ -9,7 +9,7 @@ Run directory (``$RUNS_DIR/<run-id>/``):
 - ``status.json``  the run's state, rewritten as it progresses
 - ``pid``          the detached process's pid (written by the launcher)
 - ``train.log``    the process's stdout and stderr (written by the launcher)
-- ``metrics.json`` the loss per step, carried across resumes
+- ``metrics.json`` the loss per step and any periodic validation loss, carried across resumes
 - ``checkpoints/`` ``step_<n>.ckpt`` files; the highest ``n`` is the latest
 
 The run checkpoints every :data:`CHECKPOINT_MINUTES` minutes, stops and
@@ -156,26 +156,37 @@ def _record_memory(status: dict) -> None:
     status["memory_peak"] = peak
 
 
-def _write_metrics(paths: RunPaths, metrics: list[dict]) -> None:
+def _write_metrics(
+    paths: RunPaths, metrics: list[dict], val_metrics: list[dict] | None = None
+) -> None:
     final = metrics[-1]["loss"] if metrics else None
-    payload = {"steps": len(metrics), "final_loss": final, "history": metrics}
+    payload = {
+        "steps": len(metrics),
+        "final_loss": final,
+        "history": metrics,
+        "val_history": list(val_metrics or []),
+    }
     paths.metrics.write_text(json.dumps(payload) + "\n")
 
 
-def _load_metrics(paths: RunPaths) -> list[dict]:
+def _load_metrics(paths: RunPaths) -> tuple[list[dict], list[dict]]:
     try:
         data = json.loads(paths.metrics.read_text())
     except FileNotFoundError:
-        return []
+        return [], []
     history = data.get("history")
-    return list(history) if isinstance(history, list) else []
+    val_history = data.get("val_history")
+    return (
+        list(history) if isinstance(history, list) else [],
+        list(val_history) if isinstance(val_history, list) else [],
+    )
 
 
-def _checkpoint(paths: RunPaths, trainer, metrics: list[dict]) -> Path:
+def _checkpoint(paths: RunPaths, trainer, metrics: list[dict], val_metrics: list[dict]) -> Path:
     paths.checkpoints.mkdir(parents=True, exist_ok=True)
     target = paths.checkpoints / f"step_{trainer.step_index:06d}.ckpt"
     trainer.save(target)
-    _write_metrics(paths, metrics)
+    _write_metrics(paths, metrics, val_metrics)
     return target
 
 
@@ -204,11 +215,12 @@ def run_training(
 
     trainer = build_trainer(config)
     metrics: list[dict] = []
+    val_metrics: list[dict] = []
     if resume:
         ckpt = latest_checkpoint(paths)
         if ckpt is not None:
             trainer.load(ckpt)
-            metrics = _load_metrics(paths)
+            metrics, val_metrics = _load_metrics(paths)
 
     start_step = trainer.step_index
     status = {
@@ -234,8 +246,30 @@ def run_training(
     checkpoint_interval = CHECKPOINT_MINUTES * 60.0
     last_checkpoint_at = start
 
+    # Optional periodic validation-loss logging: a trainer that exposes
+    # validate() (M1/M2) and a config that sets a positive val_every_steps cadence
+    # get a held-out validation loss recorded alongside the train loss. Absent
+    # either (the dummy trainer, gates, the from-scratch stages), this is inert.
+    val_every = int(config.extra.get("val_every_steps", 0) or 0)
+    can_validate = val_every > 0 and callable(getattr(trainer, "validate", None))
+    # Optional step-based checkpointing, for short runs where the 10-minute cadence
+    # would write only the final checkpoint: None (the default) keeps time-only.
+    ckpt_every_steps = config.checkpoint_every_steps
+    ckpt_every_steps = int(ckpt_every_steps) if ckpt_every_steps else 0
+
+    def record_validation() -> None:
+        if val_metrics and val_metrics[-1]["step"] == trainer.step_index:
+            return
+        value = trainer.validate()
+        if value is None:
+            return
+        val_metrics.append({"step": trainer.step_index, "val_loss": value})
+        status["val_loss"] = value
+
     def finish(reason: str, *, complete: bool) -> str:
-        ckpt = _checkpoint(paths, trainer, metrics)
+        if can_validate:
+            record_validation()
+        ckpt = _checkpoint(paths, trainer, metrics, val_metrics)
         _record_memory(status)
         status.update(
             status="finished",
@@ -248,14 +282,23 @@ def run_training(
         _write_status(paths, status)
         return CAPPED if reason == "cap" else COMPLETE
 
+    # Baseline validation at the resumed checkpoint, before any fine-tune step, so
+    # the logged trend starts from where the previous stage left the model.
+    if can_validate:
+        record_validation()
+
     try:
         while trainer.step_index < trainer.total_steps:
             if deadline is not None and monotonic() >= deadline:
                 return finish("cap", complete=False)
             loss = trainer.train_step()
             metrics.append({"step": trainer.step_index, "loss": loss})
-            if monotonic() - last_checkpoint_at >= checkpoint_interval:
-                _checkpoint(paths, trainer, metrics)
+            if can_validate and trainer.step_index % val_every == 0:
+                record_validation()
+            due_by_time = monotonic() - last_checkpoint_at >= checkpoint_interval
+            due_by_step = ckpt_every_steps and trainer.step_index % ckpt_every_steps == 0
+            if due_by_time or due_by_step:
+                _checkpoint(paths, trainer, metrics, val_metrics)
                 _record_memory(status)
                 status.update(
                     step=trainer.step_index,
@@ -266,6 +309,6 @@ def run_training(
         return finish("complete", complete=True)
     except Exception as exc:  # noqa: BLE001 - record any failure for the waiter
         status.update(status="failed", step=trainer.step_index, error=str(exc))
-        _write_metrics(paths, metrics)
+        _write_metrics(paths, metrics, val_metrics)
         _write_status(paths, status)
         return FAILED
