@@ -170,7 +170,9 @@ def _tune_from_stem(track) -> str:
     stem = _P(track.file).stem
     import re
 
-    return re.sub(r"^\d+[-.\s]+", "", stem).replace("_", " ").strip()
+    # Match _tune_from_file in build_aebersold_charts: strip a leading track
+    # index, including the tier-2 multi-part form ("25.1.03 - Title").
+    return re.sub(r"^\d+(?:\.\d+)*[-.\s]+", "", stem).replace("_", " ").strip()
 
 
 def load_holdout_titles(path: Path) -> list[str]:
@@ -223,8 +225,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", default=os.environ.get("DATA_DIR"))
     parser.add_argument("--out", default=None,
-                        help="dataset dir (default: <data>/aebersold/derived/dataset)")
-    parser.add_argument("--tier", type=int, default=1, choices=[0, 1])
+                        help="dataset dir (default: <data>/aebersold/derived/dataset "
+                             "for tier 1, <...>/dataset_tier<N> otherwise, so a "
+                             "tier-2 build never overwrites the tier-1 dataset)")
+    parser.add_argument("--tier", type=int, default=1, choices=[0, 1, 2])
     parser.add_argument("--min-len", type=int, default=16,
                         help="drop a track whose encoded sequence is shorter than this")
     parser.add_argument("--max-choruses", type=int, default=16)
@@ -239,13 +243,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def default_out_dir(derived: Path, tier: int) -> Path:
+    """Default dataset output dir for a tier.
+
+    Tier 1 keeps the canonical ``derived/dataset`` it has always written; any
+    other tier gets its own ``derived/dataset_tier<N>`` so a tier-2 build never
+    overwrites the tier-1 dataset a later training cycle folds into stage (c).
+    """
+    return derived / "dataset" if tier == 1 else derived / f"dataset_tier{tier}"
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if not args.data_dir:
         raise SystemExit("set DATA_DIR or pass --data-dir")
     data_dir = Path(args.data_dir)
     derived = data_dir / "aebersold" / "derived"
-    out = Path(args.out) if args.out else derived / "dataset"
+    out = Path(args.out) if args.out else default_out_dir(derived, args.tier)
 
     config = band_tokenizer_config(max_choruses=args.max_choruses)
     tokenizer = Tokenizer(config)

@@ -149,7 +149,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--data-dir", default=os.environ.get("DATA_DIR"))
     parser.add_argument("--out", default=None, help="derived dir, default <data>/aebersold/derived")
     parser.add_argument(
-        "--tier", type=int, default=0, choices=[0, 1],
+        "--tier", type=int, default=0, choices=[0, 1, 2],
         help="which manifest tier to transcribe (default 0)",
     )
     parser.add_argument("--limit", type=int, default=None)
