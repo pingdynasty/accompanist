@@ -22,19 +22,26 @@
 # FINE-TUNE on a small real set (1164 real pairs, Groove-dominated), not a
 # from-scratch stage, so it is deliberately BOUNDED: `lr` is lowered to 1e-4 (from
 # the 3e-4 pretrain LR) to adapt real feel without forgetting the harmony/form/
-# coupling learned in stages (a)/(b), and `steps` caps the run to ~3 epochs over
-# stage_c (~259 token-coverage steps/epoch at batch 16) rather than grinding to
-# the wall-clock cap and overfitting. `val_dataset`/`val_every_steps` log the
-# held-out stage_c validation loss so the stopping point can be judged, and
-# `checkpoint_every_steps` keeps per-epoch checkpoints for this short run.
+# coupling learned in stages (a)/(b). The first stage (c) fine-tune (cycle 21) was
+# only ~3 epochs / ~800 steps (28601 -> 29400) and the held-out validation was
+# still gently declining, not plateaued, and the first authoritative score showed
+# the checkpoint underfit; so `steps` now extends the fine-tune by ~10 more epochs
+# (~259 token-coverage steps/epoch at batch 16) to clear that underfitting, still
+# well short of grinding to the wall-clock cap. `val_dataset`/`val_every_steps`
+# log the held-out stage_c validation loss so the best-validation checkpoint can
+# be picked and overfitting (validation turning up) caught, and
+# `checkpoint_every_steps` keeps per-epoch checkpoints across this run.
 # Capacity stays at the M1 size (design Decision 1); raise d_model/n_layers only
 # if the pretrain visibly underfits.
 model = "m2"
-# Bounded fine-tune budget: resume step 28601 + ~800 steps (~3 epochs over
-# stage_c). The runner stops at this step count (a clean, resumable finish); the
-# --max-minutes passed to `make train` is only a safety cap above it. Next cycle,
-# repoint `dataset`/`val_dataset` at the next target and raise `steps` again.
-steps = 29400
+# Bounded fine-tune budget: the cycle-21 stage (c) fine-tune reached step 29400
+# (~3 epochs); this run resumes from there and extends by ~2600 steps (~10 more
+# epochs over stage_c) to clear the underfitting the first authoritative score
+# showed. The runner stops at this step count (a clean, resumable finish); the
+# --max-minutes passed to `make train` is a safety cap above it. The held-out
+# stage_c validation (logged every val_every_steps) picks the stopping point:
+# prefer the best-validation checkpoint over the final one if validation turns up.
+steps = 32000
 seed = 0
 # Per-epoch checkpoints so a short run keeps intermediate checkpoints (the
 # 10-minute cadence would otherwise write only the final one), letting the
