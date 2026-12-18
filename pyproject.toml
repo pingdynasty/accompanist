@@ -8,6 +8,25 @@ requires-python = ">=3.11"
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
+[project.optional-dependencies]
+# Audio-transcription toolchain for the Aebersold tier-0 pipeline
+# (accompanist.aebersold, scripts/transcribe_aebersold.py; DEL1/DEL5). The
+# project venv is provisioned out of band and has no pip, so this group is the
+# record of what the pipeline imports rather than something the venv installs
+# from here. basic-pitch runs its ICASSP-2022 model through onnxruntime and must
+# be installed WITHOUT TensorFlow (the ONNX backend only). The core symbolic
+# pipeline and the gate do not need this group; it is imported lazily and only
+# the real tier-0 run (outside the gate) requires it.
+audio = [
+    "librosa>=0.10",
+    "soundfile>=0.12",
+    "scipy>=1.11",
+    "torchcrepe>=0.0.23",
+    "beat-this>=1.1.0",
+    "basic-pitch>=0.4.0",
+    "onnxruntime>=1.16",
+]
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
