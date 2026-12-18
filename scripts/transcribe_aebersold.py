@@ -83,20 +83,40 @@ def load_verified_offsets() -> dict[str, dict]:
 
 
 def chart_alignment_check(alignment: A.ChartAlignment) -> dict:
-    """How cleanly the chart's chorus length divides the detected bars."""
+    """How cleanly the chart's chorus length divides the detected form bars.
+
+    The remainder is measured over the *form* bars (detected bars after the
+    count-in/intro anchor), so it reflects phase-correct alignment rather than
+    the raw detected-bar count.
+    """
     bpc = alignment.bars_per_chorus
     n = alignment.n_bars
+    anchor = alignment.anchor_bar
+    n_form = max(0, n - anchor)
     if not bpc:
-        return {"bars_per_chorus": bpc, "n_bars": n, "implied_choruses": None,
+        return {"bars_per_chorus": bpc, "n_bars": n, "anchor_bar": anchor,
+                "n_form_bars": n_form, "implied_choruses": None,
                 "bar_remainder": None}
-    choruses = n / bpc
-    remainder = (n % bpc) / bpc
+    choruses = n_form / bpc
+    remainder = (n_form % bpc) / bpc
     return {
         "bars_per_chorus": bpc,
         "n_bars": n,
+        "anchor_bar": anchor,
+        "n_form_bars": n_form,
         "implied_choruses": round(choruses, 3),
         "bar_remainder": round(min(remainder, 1 - remainder), 3),
     }
+
+
+def anchor_bar_for(chart_doc, bass, piano, downbeats, beats) -> int:
+    """Count-in/intro anchor from chart-to-bass harmonic agreement.
+
+    Delegates to :func:`accompanist.aebersold.anchor_chart_phase`: the bass
+    states the chord root on each bar, so the anchor is the small bar shift whose
+    chart chords best agree with the transcribed bass (piano as the fallback).
+    """
+    return A.anchor_chart_phase(chart_doc, downbeats, beats, bass, piano)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -112,6 +132,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--resume", action="store_true", help="skip tracks whose metrics already exist"
     )
+    parser.add_argument(
+        "--rescore",
+        action="store_true",
+        help="re-align/re-measure from saved transcriptions (no audio, no models, CPU-only)",
+    )
     parser.add_argument("--onset-tol", type=float, default=0.05)
     args = parser.parse_args(argv)
     if not args.data_dir:
@@ -126,6 +151,9 @@ def main(argv: list[str] | None = None) -> int:
     work_dir = derived / "_work"
     for d in (trans_dir, tokens_dir, metrics_dir, work_dir):
         d.mkdir(parents=True, exist_ok=True)
+
+    if args.rescore:
+        return rescore(data_dir, derived, args)
 
     import librosa
     import soundfile as sf
@@ -187,7 +215,8 @@ def main(argv: list[str] | None = None) -> int:
 
         chart_path = charts_dir / f"{stem}.json"
         chart_doc = json.loads(chart_path.read_text()) if chart_path.is_file() else {}
-        alignment = A.align_chart(chart_doc, downbeats, beats)
+        anchor = anchor_bar_for(chart_doc, bass, piano, downbeats, beats)
+        alignment = A.align_chart(chart_doc, downbeats, beats, anchor_bar=anchor)
         score, cfg = A.build_score(bass, piano, beats, alignment)
         tokenizer = Tokenizer(cfg)
         try:
@@ -217,6 +246,7 @@ def main(argv: list[str] | None = None) -> int:
             "n_piano_notes": len(piano),
             "n_tokens": len(token_ids),
             "token_error": token_error,
+            "anchor_bar": anchor,
             "tempo": drift,
             "piano_chord_tone_rate": piano_ct,
             "chart_alignment": align_check,
@@ -303,6 +333,96 @@ def eval_bass_against_filobass(track, bass, beats, downbeats, id_to_tune,
             "precision": p, "recall": r, "f1": f1,
         }
     return out
+
+
+def _tnote(d: dict) -> A.TNote:
+    return A.TNote(
+        pitch=int(d["pitch"]),
+        onset=float(d["onset"]),
+        offset=float(d["offset"]),
+        velocity=int(d.get("velocity", 80)),
+        confidence=float(d.get("confidence", 1.0)),
+    )
+
+
+def rescore(data_dir: Path, derived: Path, args) -> int:
+    """Re-align and re-measure every tier-0 track from its saved transcription.
+
+    Reuses the beats/downbeats/bass/piano already written under
+    ``derived/transcriptions`` (no audio decode, no models, CPU-only), recomputes
+    the count-in/intro anchor and chart alignment, and refreshes the
+    alignment-dependent fields (chart_alignment, anchor, piano chord-tone rate,
+    tokens) of each metrics record. Fields from the heavy run (bass_eval, note
+    counts) are preserved.
+    """
+    charts_dir = derived / "charts"
+    trans_dir = derived / "transcriptions"
+    tokens_dir = derived / "tokens"
+    metrics_dir = derived / "metrics"
+
+    tracks = A.load_tier0_tracks(data_dir)
+    if args.only:
+        tracks = [t for t in tracks if args.only in t.file]
+    if args.only_verified:
+        tracks = [t for t in tracks if t.filobass_id is not None]
+    if args.limit:
+        tracks = tracks[: args.limit]
+
+    summary: list[dict] = []
+    for idx, track in enumerate(tracks, 1):
+        stem = A.track_stem(track)
+        trans_path = trans_dir / f"{stem}.json"
+        metrics_path = metrics_dir / f"{stem}.json"
+        if not trans_path.is_file():
+            print(f"[{idx}/{len(tracks)}] no transcription, skip {track.file}")
+            if metrics_path.is_file():
+                summary.append(json.loads(metrics_path.read_text()))
+            continue
+        tr = json.loads(trans_path.read_text())
+        beats = np.asarray(tr["beats_s"], dtype=np.float64)
+        downbeats = np.asarray(tr["downbeats_s"], dtype=np.float64)
+        bass = [_tnote(d) for d in tr["bass"]]
+        piano = [_tnote(d) for d in tr["piano"]]
+
+        chart_path = charts_dir / f"{stem}.json"
+        chart_doc = json.loads(chart_path.read_text()) if chart_path.is_file() else {}
+        anchor = anchor_bar_for(chart_doc, bass, piano, downbeats, beats)
+        alignment = A.align_chart(chart_doc, downbeats, beats, anchor_bar=anchor)
+        score, cfg = A.build_score(bass, piano, beats, alignment)
+        tokenizer = Tokenizer(cfg)
+        try:
+            token_ids = tokenizer.encode_parts_ids(score)
+            token_error = None
+        except Exception as exc:  # noqa: BLE001
+            token_ids = []
+            token_error = str(exc)
+
+        rec = json.loads(metrics_path.read_text()) if metrics_path.is_file() else {
+            "stem": stem, "file": track.file, "filobass_id": track.filobass_id,
+        }
+        rec["anchor_bar"] = anchor
+        rec["n_tokens"] = len(token_ids)
+        rec["token_error"] = token_error
+        rec["piano_chord_tone_rate"] = A.chord_tone_rate(piano, beats, alignment)
+        rec["chart_alignment"] = chart_alignment_check(alignment)
+        rec.setdefault("chart_status", chart_doc.get("status"))
+        rec.setdefault("chart_form", chart_doc.get("form"))
+
+        (tokens_dir / f"{stem}.json").write_text(json.dumps({
+            "stem": stem, "token_ids": token_ids,
+            "part_names": list(cfg.part_names), "vocab_size": len(tokenizer.vocab),
+        }) + "\n")
+        metrics_path.write_text(json.dumps(rec, indent=2) + "\n")
+        summary.append(rec)
+        ca = rec["chart_alignment"]
+        print(f"[{idx}/{len(tracks)}] {stem} anchor={anchor} "
+              f"remainder={ca.get('bar_remainder')} status={rec.get('chart_status')}",
+              flush=True)
+
+    (metrics_dir / "_summary.json").write_text(json.dumps(
+        {"n_tracks": len(summary), "tracks": summary}, indent=2) + "\n")
+    print(f"\nrescored {len(summary)} tracks into {metrics_dir}")
+    return 0
 
 
 if __name__ == "__main__":

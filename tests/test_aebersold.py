@@ -196,6 +196,114 @@ def test_align_chart_sets_choruses_and_downbeat_beats():
     assert al.bar_labels == ["C7", "F7", "C7", "F7"]
     assert al.downbeat_beats == [0, 4, 8, 12]
     assert al.choruses == {0: 0, 1: 0, 2: 1, 3: 1}
+    assert al.anchor_bar == 0
+
+
+# ---------------------------------------------------------------------------
+# Count-in / intro phase anchoring.
+# ---------------------------------------------------------------------------
+def _roots_chart():
+    """A 4-bar C-C-G-G form (bpc=4) and the root pitch of each form bar."""
+    doc = {"bars_per_chorus": 4, "chart": {"cycling": False, "bars": ["C", "C", "G", "G"]}}
+    roots = {"C": 48, "G": 55}  # chord roots an octave apart from the pitch classes
+    return doc, roots
+
+
+def _bass_on_form(downbeats, roots, labels_by_bar, start_bar):
+    """A bass note on the root of each form bar from ``start_bar`` onward."""
+    notes = []
+    for idx in range(start_bar, len(downbeats)):
+        label = labels_by_bar[(idx - start_bar) % len(labels_by_bar)]
+        notes.append(A.TNote(roots[label], float(downbeats[idx]) + 0.01,
+                             float(downbeats[idx]) + 0.5))
+    return notes
+
+
+def test_anchor_chart_phase_finds_two_bar_count_in():
+    beats = np.arange(0.0, 20.0, 0.5)  # downbeats land on beats 0,4,8,...
+    downbeats = np.arange(0.0, 20.0, 2.0)  # 10 bars
+    doc, roots = _roots_chart()
+    # Bass states the form only from detected bar 2 (a two-bar count-in).
+    bass = _bass_on_form(downbeats, roots, ["C", "C", "G", "G"], start_bar=2)
+    assert A.anchor_chart_phase(doc, downbeats, beats, bass) == 2
+
+
+def test_anchor_chart_phase_zero_when_aligned_from_start():
+    beats = np.arange(0.0, 20.0, 0.5)
+    downbeats = np.arange(0.0, 20.0, 2.0)
+    doc, roots = _roots_chart()
+    bass = _bass_on_form(downbeats, roots, ["C", "C", "G", "G"], start_bar=0)
+    assert A.anchor_chart_phase(doc, downbeats, beats, bass) == 0
+
+
+def test_anchor_chart_phase_falls_back_to_piano():
+    beats = np.arange(0.0, 20.0, 0.5)
+    downbeats = np.arange(0.0, 20.0, 2.0)
+    doc, roots = _roots_chart()
+    piano = _bass_on_form(downbeats, roots, ["C", "C", "G", "G"], start_bar=2)
+    assert A.anchor_chart_phase(doc, downbeats, beats, [], piano) == 2
+
+
+def test_anchor_chart_phase_zero_without_period_or_evidence():
+    beats = np.arange(0.0, 20.0, 0.5)
+    downbeats = np.arange(0.0, 20.0, 2.0)
+    doc, roots = _roots_chart()
+    bass = _bass_on_form(downbeats, roots, ["C", "C", "G", "G"], start_bar=2)
+    # No chorus length: nothing to phase-align.
+    no_period = {"chart": {"cycling": False, "bars": ["C", "C", "G", "G"]}}
+    assert A.anchor_chart_phase(no_period, downbeats, beats, bass) == 0
+    # No harmonic evidence.
+    assert A.anchor_chart_phase(doc, downbeats, beats, []) == 0
+
+
+def test_anchor_chart_phase_respects_max_intro_bars():
+    beats = np.arange(0.0, 20.0, 0.5)
+    downbeats = np.arange(0.0, 20.0, 2.0)
+    doc, roots = _roots_chart()
+    bass = _bass_on_form(downbeats, roots, ["C", "C", "G", "G"], start_bar=2)
+    # The default window reaches the real two-bar count-in; a one-bar window
+    # bounds the search short of it (it can only reach bar 1).
+    assert A.anchor_chart_phase(doc, downbeats, beats, bass) == 2
+    assert A.anchor_chart_phase(doc, downbeats, beats, bass, max_intro_bars=1) <= 1
+
+
+def test_align_chart_anchor_shifts_phase():
+    # 4-bar form, a 2-bar count-in: chorus 1 opens at detected downbeat 2.
+    beats = np.arange(0.0, 24.0, 0.5)
+    downbeats = np.array([0.0, 2.0, 4.0, 6.0, 8.0, 10.0])
+    doc = {"bars_per_chorus": 2, "chart": {"cycling": False, "bars": ["C7", "F7"]}}
+    al = A.align_chart(doc, downbeats, beats, anchor_bar=2)
+    assert al.anchor_bar == 2
+    # First two bars are the intro: no chart label, no chorus.
+    assert al.bar_labels[:2] == [None, None]
+    assert al.bar_labels[2:] == ["C7", "F7", "C7", "F7"]
+    assert al.choruses == {2: 0, 3: 0, 4: 1, 5: 1}
+
+
+def test_align_chart_anchor_clamped_past_end():
+    beats = np.arange(0.0, 8.0, 0.5)
+    downbeats = np.array([0.0, 2.0])
+    doc = {"bars_per_chorus": 1, "chart": {"cycling": False, "bars": ["C"]}}
+    al = A.align_chart(doc, downbeats, beats, anchor_bar=5)
+    assert al.anchor_bar == 2
+    assert al.bar_labels == [None, None]
+    assert al.choruses == {}
+
+
+def test_build_score_with_anchor_places_chords_after_intro():
+    beats = np.arange(0.0, 24.0, 0.5)
+    downbeats = np.array([0.0, 2.0, 4.0, 6.0])
+    doc = {"bars_per_chorus": 1, "chart": {"cycling": False, "bars": ["C"]}}
+    al = A.align_chart(doc, downbeats, beats, anchor_bar=1)
+    # A note in the intro bar is not judged against any chord.
+    intro_piano = [A.TNote(61, 0.0, 0.5)]
+    ct = A.chord_tone_rate(intro_piano, beats, al)
+    assert ct["judged"] == 0
+    bass = [A.TNote(40, 2.0, 2.5)]
+    score, cfg = A.build_score(bass, [], beats, al)
+    # Chords only on the labelled (post-intro) bars.
+    assert all(beat >= al.downbeat_beats[1] for beat in score.chords)
+    Tokenizer(cfg).encode_parts_ids(score)  # must not raise
 
 
 # ---------------------------------------------------------------------------

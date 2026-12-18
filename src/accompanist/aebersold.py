@@ -68,6 +68,7 @@ __all__ = [
     "chord_to_pitch_classes",
     "to_band_chord_label",
     "chart_bar_labels",
+    "anchor_chart_phase",
     "align_chart",
     "build_score",
     "onset_match",
@@ -661,15 +662,71 @@ def chart_bar_labels(chart_doc: dict, n_bars: int) -> list[str | None]:
     return [None] * n_bars
 
 
+def anchor_chart_phase(
+    chart_doc: dict,
+    downbeats_s: Sequence[float],
+    beats_s: Sequence[float],
+    bass: Sequence[TNote],
+    piano: Sequence[TNote] | None = None,
+    *,
+    max_intro_bars: int = 4,
+    min_improvement: float = 0.02,
+    beats_per_bar: int = 4,
+) -> int:
+    """Index of the detected downbeat where chorus 1 begins (count-in/intro skip).
+
+    Aebersold tracks open with a drummer's count-in (usually one or two bars)
+    before the rhythm section states chorus 1, so detected downbeat 0 sits ahead
+    of the chart and the chart is a bar or two out of phase. The bass states the
+    chord root on each bar, so the correct anchor is the small bar shift whose
+    chart chords best agree with the transcribed bass. Each candidate anchor in
+    ``0..max_intro_bars`` aligns the chart (:func:`align_chart`) and is scored by
+    the bass chord-tone rate (:func:`chord_tone_rate`); a non-zero shift is taken
+    only when it beats no shift by at least ``min_improvement``, and ties go to
+    the smallest shift, so a track with no clear count-in keeps anchor 0.
+
+    Falls back to the piano when no bass was transcribed. Returns 0 for a chart
+    with no chorus length (nothing to phase-align against), fewer than two
+    downbeats, or no harmonic evidence.
+    """
+    bpc = chart_doc.get("bars_per_chorus")
+    downbeats = np.asarray(downbeats_s, dtype=np.float64)
+    n = len(downbeats)
+    harmony = list(bass) if bass else list(piano or [])
+    if not bpc or n < 2 or not harmony:
+        return 0
+
+    def score(anchor: int) -> float:
+        al = align_chart(chart_doc, downbeats, beats_s,
+                         beats_per_bar=beats_per_bar, anchor_bar=anchor)
+        r = chord_tone_rate(harmony, beats_s, al)["rate"]
+        return r if r is not None else 0.0
+
+    kmax = min(int(max_intro_bars), n - 1)
+    base = score(0)
+    best_anchor, best_rate = 0, base
+    for anchor in range(1, kmax + 1):
+        r = score(anchor)
+        if r > best_rate + 1e-9 and r >= base + min_improvement:
+            best_anchor, best_rate = anchor, r
+    return best_anchor
+
+
 @dataclass
 class ChartAlignment:
-    """A chart aligned to detected bars."""
+    """A chart aligned to detected bars.
+
+    ``anchor_bar`` is the index of the detected downbeat taken as the first bar
+    of chorus 1: detected downbeats before it are the count-in/intro and carry
+    no chart label (see :func:`find_anchor_downbeat`).
+    """
 
     bar_labels: list[str | None]
     bars_per_chorus: int | None
     n_bars: int
     downbeat_beats: list[int]
     choruses: dict[int, int] = field(default_factory=dict)
+    anchor_bar: int = 0
 
     def chord_at_beat(self, beat: float) -> frozenset[int] | None:
         bar = int(beat // 4)
@@ -684,29 +741,37 @@ def align_chart(
     beats_s: Sequence[float],
     *,
     beats_per_bar: int = 4,
+    anchor_bar: int = 0,
 ) -> ChartAlignment:
     """Align a derived chart to the detected downbeats.
 
-    Each detected downbeat opens a bar; the chart's one-chorus progression is
+    Chorus 1 opens at the detected downbeat ``anchor_bar`` (the first musically
+    strong downbeat from :func:`find_anchor_downbeat`, default 0), so the
+    count-in/intro downbeats before it carry no chart label. From the anchor on,
+    each detected downbeat opens a bar and the chart's one-chorus progression is
     repeated across the bars and labelled per bar. The returned alignment also
-    carries the integer beat index of each downbeat and a chorus number per bar,
-    ready for the tokenizer's ``CHORD`` / ``CHORUS`` tokens.
+    carries the integer beat index of each downbeat and a chorus number per bar
+    (counted from the anchor), ready for the tokenizer's ``CHORD`` / ``CHORUS``
+    tokens.
     """
     downbeats = np.asarray(downbeats_s, dtype=np.float64)
     n_bars = len(downbeats)
-    bar_labels = chart_bar_labels(chart_doc, n_bars)
+    anchor = max(0, min(int(anchor_bar), n_bars))
+    form_labels = chart_bar_labels(chart_doc, n_bars - anchor)
+    bar_labels: list[str | None] = [None] * anchor + form_labels
     bpc = chart_doc.get("bars_per_chorus")
     downbeat_beats = [int(round(x)) for x in seconds_to_beats(downbeats, beats_s)] if n_bars else []
     choruses: dict[int, int] = {}
     if bpc:
-        for b in range(n_bars):
-            choruses[b] = b // bpc
+        for b in range(anchor, n_bars):
+            choruses[b] = (b - anchor) // bpc
     return ChartAlignment(
         bar_labels=bar_labels,
         bars_per_chorus=bpc,
         n_bars=n_bars,
         downbeat_beats=downbeat_beats,
         choruses=choruses,
+        anchor_bar=anchor,
     )
 
 
