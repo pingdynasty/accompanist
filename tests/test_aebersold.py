@@ -1,0 +1,343 @@
+"""Gate-safe tests for the Aebersold tier-0 pipeline (accompanist.aebersold).
+
+These cover the signal-segmentation, chart-alignment, token-emission and
+measurement code on synthetic fixtures and stubbed models. They never read
+``$DATA_DIR`` audio, the network or the large transcription models: the model
+wrappers take injected callables, so the whole pipeline orchestration runs here
+on a tiny synthetic stereo wav with stub beat/pitch outputs. The real tier-0 run
+happens outside the gate in scripts/transcribe_aebersold.py.
+"""
+
+from __future__ import annotations
+
+import wave
+from pathlib import Path
+
+import mido
+import numpy as np
+
+from accompanist import aebersold as A
+from accompanist.tokenizer import Tokenizer
+
+
+# ---------------------------------------------------------------------------
+# Channel layout.
+# ---------------------------------------------------------------------------
+def test_split_channels_split_returns_distinct_sides():
+    audio = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=np.float32)
+    bass, piano, separated = A.split_channels(audio, "split")
+    assert separated is True
+    assert np.allclose(bass, [1, 2, 3])
+    assert np.allclose(piano, [4, 5, 6])
+
+
+def test_split_channels_mixed_returns_mono_both_sides():
+    audio = np.array([[1.0, 3.0], [3.0, 5.0]], dtype=np.float32)
+    bass, piano, separated = A.split_channels(audio, "mixed")
+    assert separated is False
+    assert np.allclose(bass, piano)
+    assert np.allclose(bass, [2.0, 4.0])
+
+
+def test_split_channels_mono_input():
+    bass, piano, separated = A.split_channels(np.array([1.0, 2.0]), "split")
+    assert separated is False
+    assert np.allclose(bass, piano)
+
+
+# ---------------------------------------------------------------------------
+# Bass f0 segmentation.
+# ---------------------------------------------------------------------------
+def test_f0_to_notes_splits_on_pitch_jump():
+    hop = 0.01
+    n = 100
+    times = np.arange(n) * hop
+    # 50 frames at A2 (110 Hz), then 50 at A3 (220 Hz).
+    f0 = np.concatenate([np.full(50, 110.0), np.full(50, 220.0)])
+    periodicity = np.full(n, 0.9)
+    notes = A.f0_to_notes(f0, periodicity, times, confidence_threshold=0.5,
+                          min_duration_s=0.05)
+    assert len(notes) == 2
+    assert notes[0].pitch == 45  # A2
+    assert notes[1].pitch == 57  # A3
+    assert notes[0].onset < notes[1].onset
+
+
+def test_f0_to_notes_drops_unvoiced_and_short():
+    hop = 0.01
+    times = np.arange(20) * hop
+    f0 = np.full(20, 110.0)
+    periodicity = np.full(20, 0.2)  # all below threshold
+    assert A.f0_to_notes(f0, periodicity, times) == []
+
+
+# ---------------------------------------------------------------------------
+# Piano events.
+# ---------------------------------------------------------------------------
+def test_piano_events_to_notes():
+    events = [(0.0, 0.5, 60, 0.8, None), (0.5, 1.0, 64, 0.4, None)]
+    notes = A.piano_events_to_notes(events)
+    assert [n.pitch for n in notes] == [60, 64]
+    assert notes[0].velocity > notes[1].velocity
+    assert all(n.offset > n.onset for n in notes)
+
+
+# ---------------------------------------------------------------------------
+# MIDI in seconds.
+# ---------------------------------------------------------------------------
+def test_read_midi_notes_seconds(tmp_path: Path):
+    mid = mido.MidiFile(ticks_per_beat=480)
+    track = mido.MidiTrack()
+    mid.tracks.append(track)
+    track.append(mido.MetaMessage("set_tempo", tempo=500000, time=0))  # 120 bpm
+    track.append(mido.Message("note_on", note=40, velocity=90, time=480))  # at 0.5 s
+    track.append(mido.Message("note_off", note=40, velocity=0, time=480))  # at 1.0 s
+    path = tmp_path / "t.mid"
+    mid.save(str(path))
+    notes = A.read_midi_notes_seconds(path)
+    assert len(notes) == 1
+    assert notes[0].pitch == 40
+    assert abs(notes[0].onset - 0.5) < 1e-3
+    assert abs(notes[0].offset - 1.0) < 1e-3
+
+
+# ---------------------------------------------------------------------------
+# Beat / tempo helpers.
+# ---------------------------------------------------------------------------
+def test_seconds_to_beats_linear_and_extrapolates():
+    beats = np.arange(0.0, 5.0, 0.5)  # 120 bpm
+    assert abs(float(A.seconds_to_beats(1.0, beats)) - 2.0) < 1e-6
+    assert abs(float(A.seconds_to_beats(1.25, beats)) - 2.5) < 1e-6
+    # Before the first beat extrapolates negative.
+    assert float(A.seconds_to_beats(-0.5, beats)) < 0.0
+
+
+def test_tempo_drift_constant_and_accelerating():
+    steady = np.arange(0.0, 10.0, 0.5)
+    d = A.tempo_drift(steady)
+    assert abs(d["mean_bpm"] - 120.0) < 1e-6
+    assert abs(d["drift_bpm_per_min"]) < 1e-6
+    # Accelerating: intervals shrink -> rising bpm -> positive drift.
+    times = np.cumsum([0.6 - 0.01 * i for i in range(20)])
+    accel = A.tempo_drift(times)
+    assert accel["drift_bpm_per_min"] > 0
+
+
+# ---------------------------------------------------------------------------
+# Chord labels.
+# ---------------------------------------------------------------------------
+def test_chord_to_pitch_classes():
+    assert A.chord_to_pitch_classes("C") == frozenset({0, 4, 7})
+    assert A.chord_to_pitch_classes("Bb7") == frozenset({10, 2, 5, 8})
+    assert A.chord_to_pitch_classes("Ebm7") == frozenset({3, 6, 10, 1})
+    assert A.chord_to_pitch_classes("Ebmaj7") == frozenset({3, 7, 10, 2})
+    assert A.chord_to_pitch_classes("Dm7b5") == frozenset({2, 5, 8, 0})
+    assert A.chord_to_pitch_classes("") is None
+    assert A.chord_to_pitch_classes("??") is None
+
+
+def test_to_band_chord_label_reduces_extended_qualities():
+    # Extended dominants collapse to the plain dominant; roots re-spell as flats.
+    assert A.to_band_chord_label("C7b9") == "C7"
+    assert A.to_band_chord_label("Bb13") == "Bb7"
+    assert A.to_band_chord_label("F#maj9") == "Gbmaj7"
+    assert A.to_band_chord_label("Am9") == "Am7"
+    assert A.to_band_chord_label("Ddim7") == "Ddim7"
+    assert A.to_band_chord_label("C") == "C"
+    assert A.to_band_chord_label(None) is None
+    assert A.to_band_chord_label("NC") is None
+
+
+def test_build_score_reduces_chords_into_band_vocabulary():
+    from accompanist.duet import band_chord_labels
+
+    labels = set(band_chord_labels())
+    beats = np.arange(0.0, 8.0, 0.5)
+    downbeats = np.array([0.0, 2.0])
+    # A FiloBass-style chart with an extended dominant.
+    doc = {"bars_per_chorus": 1, "chart": {"measures": [["C7b9"]]}}
+    al = A.align_chart(doc, downbeats, beats)
+    bass = [A.TNote(40, 0.0, 0.5)]
+    score, cfg = A.build_score(bass, [], beats, al)
+    assert all(v in labels for v in score.chords.values())
+    Tokenizer(cfg).encode_parts_ids(score)  # must not raise
+
+
+# ---------------------------------------------------------------------------
+# Chart bar labels and alignment.
+# ---------------------------------------------------------------------------
+def test_chart_bar_labels_coverage_bars_cycle():
+    doc = {"chart": {"cycling": False, "bars": ["F7", "Bb7", "F7"]}}
+    labels = A.chart_bar_labels(doc, 7)
+    assert labels == ["F7", "Bb7", "F7", "F7", "Bb7", "F7", "F7"]
+
+
+def test_chart_bar_labels_filobass_measures_with_period():
+    doc = {"bars_per_chorus": 2, "chart": {"measures": [["A"], ["B"], ["A"], ["B"]]}}
+    assert A.chart_bar_labels(doc, 5) == ["A", "B", "A", "B", "A"]
+
+
+def test_chart_bar_labels_cycling_keys_advance_per_chorus():
+    doc = {"chart": {"cycling": True, "keys": {"C": ["C7", "C7"], "F": ["F7", "F7"]}}}
+    labels = A.chart_bar_labels(doc, 4)
+    assert labels == ["C7", "C7", "F7", "F7"]
+
+
+def test_chart_bar_labels_unresolved_is_none():
+    assert A.chart_bar_labels({"chart": None}, 3) == [None, None, None]
+
+
+def test_align_chart_sets_choruses_and_downbeat_beats():
+    beats = np.arange(0.0, 8.0, 0.5)  # 0.5 s per beat
+    downbeats = np.array([0.0, 2.0, 4.0, 6.0])  # every 4 beats
+    doc = {"bars_per_chorus": 2, "chart": {"cycling": False, "bars": ["C7", "F7"]}}
+    al = A.align_chart(doc, downbeats, beats)
+    assert al.n_bars == 4
+    assert al.bar_labels == ["C7", "F7", "C7", "F7"]
+    assert al.downbeat_beats == [0, 4, 8, 12]
+    assert al.choruses == {0: 0, 1: 0, 2: 1, 3: 1}
+
+
+# ---------------------------------------------------------------------------
+# Score building and token round trip.
+# ---------------------------------------------------------------------------
+def test_build_score_emits_decodable_tokens():
+    beats = np.arange(0.0, 8.0, 0.5)
+    downbeats = np.array([0.0, 2.0, 4.0, 6.0])
+    doc = {"bars_per_chorus": 2, "chart": {"cycling": False, "bars": ["C", "F"]}}
+    al = A.align_chart(doc, downbeats, beats)
+    bass = [A.TNote(40, 0.0, 0.5), A.TNote(43, 0.5, 1.0)]
+    piano = [A.TNote(60, 0.0, 0.5), A.TNote(64, 0.0, 0.5), A.TNote(67, 0.0, 0.5)]
+    score, cfg = A.build_score(bass, piano, beats, al)
+    assert "bass" in score.parts and "piano" in score.parts
+    assert score.chords  # chords placed at downbeat beats
+    tk = Tokenizer(cfg)
+    ids = tk.encode_parts_ids(score)
+    assert len(ids) > 0
+    back = tk.decode_parts_ids(ids)
+    assert "bass" in back.parts and "piano" in back.parts
+
+
+# ---------------------------------------------------------------------------
+# Measurements.
+# ---------------------------------------------------------------------------
+def test_onset_match_greedy_one_to_one():
+    matched = A.onset_match([0.0, 1.0, 2.0], [0.02, 1.01, 5.0], tolerance=0.05)
+    assert sorted(matched) == [(0, 0), (1, 1)]
+
+
+def test_best_offset_recovers_shift():
+    ref = [0.0, 1.0, 2.0, 3.0]
+    pred = [x + 1.7 for x in ref]
+    search = np.arange(1.0, 2.5, 0.05)
+    off, n = A.best_offset(pred, ref, search=search, tolerance=0.03)
+    assert abs(off - 1.7) < 0.06
+    assert n == 4
+
+
+def test_bass_onset_metrics_pitch_accuracy():
+    ref = [A.TNote(40, 0.0, 0.5), A.TNote(45, 1.0, 1.5), A.TNote(50, 2.0, 2.5)]
+    pred = [A.TNote(40, 0.01, 0.5), A.TNote(45, 1.0, 1.5), A.TNote(52, 2.0, 2.5)]
+    m = A.bass_onset_metrics(pred, ref, offset=0.0, tolerance=0.05)
+    assert m["n_matched"] == 3
+    assert abs(m["f1"] - 1.0) < 1e-9
+    assert abs(m["pitch_acc_exact"] - 2 / 3) < 1e-9
+    assert abs(m["pitch_acc_pitch_class"] - 2 / 3) < 1e-9
+
+
+def test_chord_tone_rate_over_judged_onsets():
+    beats = np.arange(0.0, 8.0, 0.5)
+    downbeats = np.array([0.0, 2.0])
+    doc = {"bars_per_chorus": 1, "chart": {"cycling": False, "bars": ["C"]}}
+    al = A.align_chart(doc, downbeats, beats)
+    # C major triad pcs {0,4,7}: pitch 60 (C) is a chord tone, 61 (Db) is not.
+    notes = [A.TNote(60, 0.0, 0.5), A.TNote(61, 0.5, 1.0)]
+    ct = A.chord_tone_rate(notes, beats, al)
+    assert ct["judged"] == 2
+    assert ct["chord_tones"] == 1
+    assert abs(ct["rate"] - 0.5) < 1e-9
+
+
+# ---------------------------------------------------------------------------
+# Model wrappers with injected stubs (no torch / torchcrepe / beat_this / basic_pitch).
+# ---------------------------------------------------------------------------
+def test_run_torchcrepe_with_stubs():
+    audio = np.zeros(32000, dtype=np.float32)
+
+    def resample(a, orig_sr, target_sr):
+        return a  # pretend already at target sr
+
+    def predict(a):
+        frames = 50
+        return np.full(frames, 110.0), np.full(frames, 0.9)
+
+    f0, pd, times = A.run_torchcrepe(audio, A.CREPE_SR, predict_fn=predict,
+                                     resample_fn=resample, hop_length=160)
+    assert len(f0) == 50 and len(times) == 50
+    assert abs(times[1] - 160 / A.CREPE_SR) < 1e-9
+
+
+def test_detect_beats_with_stub():
+    def f2b(path):
+        return np.array([0.0, 0.5, 1.0]), np.array([0.0, 1.0])
+
+    beats, downbeats = A.detect_beats("ignored", file2beats=f2b)
+    assert len(beats) == 3 and len(downbeats) == 2
+
+
+def test_transcribe_piano_with_stub():
+    def predict(path):
+        return [(0.0, 0.5, 60, 0.7, None)]
+
+    notes = A.transcribe_piano("ignored.wav", predict_fn=predict)
+    assert len(notes) == 1 and notes[0].pitch == 60
+
+
+def _write_stereo_wav(path: Path, sr: int = 16000, seconds: float = 0.5):
+    n = int(sr * seconds)
+    t = np.arange(n) / sr
+    left = (0.3 * np.sin(2 * np.pi * 110.0 * t)).astype(np.float32)
+    right = (0.3 * np.sin(2 * np.pi * 261.6 * t)).astype(np.float32)
+    inter = np.empty(n * 2, dtype=np.int16)
+    inter[0::2] = np.clip(left * 32767, -32768, 32767).astype(np.int16)
+    inter[1::2] = np.clip(right * 32767, -32768, 32767).astype(np.int16)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(inter.tobytes())
+
+
+def test_full_pipeline_on_synthetic_wav_with_stubs(tmp_path: Path):
+    """End-to-end orchestration on a synthetic stereo wav with stubbed models."""
+    wav = tmp_path / "synthetic_stereo.wav"
+    _write_stereo_wav(wav)
+    sr = 16000
+
+    with wave.open(str(wav), "rb") as wf:
+        frames = wf.readframes(wf.getnframes())
+    inter = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+    audio = np.stack([inter[0::2], inter[1::2]])
+
+    bass_ch, piano_ch, separated = A.split_channels(audio, "split")
+    assert separated is True
+
+    def crepe(a):
+        frames = 50
+        return np.full(frames, 110.0), np.full(frames, 0.9)
+
+    bass = A.transcribe_bass(bass_ch, sr, predict_fn=crepe,
+                             resample_fn=lambda a, orig_sr, target_sr: a)
+    assert bass and bass[0].pitch == 45
+
+    piano = A.transcribe_piano(wav, predict_fn=lambda p: [(0.0, 0.4, 60, 0.8, None)])
+    assert piano
+
+    beats, downbeats = A.detect_beats(
+        wav, file2beats=lambda p: (np.arange(0.0, 2.0, 0.25), np.array([0.0, 1.0]))
+    )
+    doc = {"bars_per_chorus": 1, "chart": {"cycling": False, "bars": ["C"]}}
+    al = A.align_chart(doc, downbeats, beats)
+    score, cfg = A.build_score(bass, piano, beats, al)
+    ids = Tokenizer(cfg).encode_parts_ids(score)
+    assert len(ids) > 0
